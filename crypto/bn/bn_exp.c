@@ -601,9 +601,15 @@ static int MOD_EXP_CTIME_COPY_FROM_PREBUF(BIGNUM *b, int top,
  * out by Colin Percival,
  * http://www.daemonology.net/hyperthreading-considered-harmful/)
  */
-int bn_mod_exp_mont_fixed_top(BIGNUM *rr, const BIGNUM *a, const BIGNUM *p,
-    const BIGNUM *m, BN_CTX *ctx,
-    BN_MONT_CTX *in_mont)
+static inline int exp_mont_product(BIGNUM *r, const BIGNUM *a, const BIGNUM *b,
+    BN_MONT_CTX *mont, BN_CTX *ctx, int fixed_prime_bits)
+{
+    return fixed_prime_bits ? ossl_mlx_mont_mul(r, a, b, mont, ctx)
+                            : bn_mul_mont_fixed_top(r, a, b, mont, ctx);
+}
+
+static int mod_exp_mont_fixed_top(BIGNUM *rr, const BIGNUM *a, const BIGNUM *p,
+    const BIGNUM *m, BN_CTX *ctx, BN_MONT_CTX *in_mont, int fixed_prime_bits)
 {
     int i, bits, ret = 0, window, wvalue, wmask, window0;
     int top;
@@ -618,7 +624,7 @@ int bn_mod_exp_mont_fixed_top(BIGNUM *rr, const BIGNUM *a, const BIGNUM *p,
     unsigned int t4 = 0;
 #endif
 
-    if (!BN_is_odd(m)) {
+    if (fixed_prime_bits == 0 && !BN_is_odd(m)) {
         ERR_raise(ERR_LIB_BN, BN_R_CALLED_WITH_EVEN_MODULUS);
         return 0;
     }
@@ -661,7 +667,7 @@ int bn_mod_exp_mont_fixed_top(BIGNUM *rr, const BIGNUM *a, const BIGNUM *p,
             goto err;
     }
 
-    if (a->neg || BN_ucmp(a, m) >= 0) {
+    if (!fixed_prime_bits && (a->neg || BN_ucmp(a, m) >= 0)) {
         BIGNUM *reduced = BN_CTX_get(ctx);
         if (reduced == NULL
             || !BN_nnmod(reduced, a, m, ctx)) {
@@ -676,7 +682,7 @@ int bn_mod_exp_mont_fixed_top(BIGNUM *rr, const BIGNUM *a, const BIGNUM *p,
      * RSAZ exponentiation. For further information see
      * crypto/bn/rsaz_exp.c and accompanying assembly modules.
      */
-    if ((16 == a->top) && (16 == p->top) && (BN_num_bits(m) == 1024)
+    if ((16 == a->top) && (16 == p->top) && ((fixed_prime_bits ? fixed_prime_bits : BN_num_bits(m)) == 1024)
         && rsaz_avx2_eligible()) {
         if (NULL == bn_wexpand(rr, 16))
             goto err;
@@ -684,16 +690,22 @@ int bn_mod_exp_mont_fixed_top(BIGNUM *rr, const BIGNUM *a, const BIGNUM *p,
             mont->n0[0]);
         rr->top = 16;
         rr->neg = 0;
-        bn_correct_top(rr);
+        if (fixed_prime_bits)
+            rr->flags |= BN_FLG_FIXED_TOP;
+        else
+            bn_correct_top(rr);
         ret = 1;
         goto err;
-    } else if ((8 == a->top) && (8 == p->top) && (BN_num_bits(m) == 512)) {
+    } else if ((8 == a->top) && (8 == p->top) && ((fixed_prime_bits ? fixed_prime_bits : BN_num_bits(m)) == 512)) {
         if (NULL == bn_wexpand(rr, 8))
             goto err;
         RSAZ_512_mod_exp(rr->d, a->d, p->d, m->d, mont->n0[0], mont->RR.d);
         rr->top = 8;
         rr->neg = 0;
-        bn_correct_top(rr);
+        if (fixed_prime_bits)
+            rr->flags |= BN_FLG_FIXED_TOP;
+        else
+            bn_correct_top(rr);
         ret = 1;
         goto err;
     }
@@ -749,7 +761,7 @@ int bn_mod_exp_mont_fixed_top(BIGNUM *rr, const BIGNUM *a, const BIGNUM *p,
 
     /* prepare a^0 in Montgomery domain */
 #if 1 /* by Shay Gueron's suggestion */
-    if (m->d[top - 1] & (((BN_ULONG)1) << (BN_BITS2 - 1))) {
+    if (fixed_prime_bits || m->d[top - 1] & (((BN_ULONG)1) << (BN_BITS2 - 1))) {
         /* 2^(top*BN_BITS2) - m */
         tmp.d[0] = (0 - m->d[0]) & BN_MASK2;
         for (i = 1; i < top; i++)
@@ -762,7 +774,7 @@ int bn_mod_exp_mont_fixed_top(BIGNUM *rr, const BIGNUM *a, const BIGNUM *p,
         goto err;
 
     /* prepare a^1 in Montgomery domain */
-    if (!bn_to_mont_fixed_top(&am, a, mont, ctx))
+    if (!exp_mont_product(&am, a, &mont->RR, mont, ctx, fixed_prime_bits))
         goto err;
 
     if (top > BN_SOFT_LIMIT)
@@ -901,7 +913,8 @@ int bn_mod_exp_mont_fixed_top(BIGNUM *rr, const BIGNUM *a, const BIGNUM *p,
         top *= 2;
         /* back to 32-bit domain */
         tmp.top = top;
-        bn_correct_top(&tmp);
+        if (!fixed_prime_bits)
+            bn_correct_top(&tmp);
         OPENSSL_cleanse(np, top * sizeof(BN_ULONG));
     } else
 #endif
@@ -1050,14 +1063,14 @@ int bn_mod_exp_mont_fixed_top(BIGNUM *rr, const BIGNUM *a, const BIGNUM *p,
          * performance advantage of sqr over mul).
          */
         if (window > 1) {
-            if (!bn_mul_mont_fixed_top(&tmp, &am, &am, mont, ctx))
+            if (!exp_mont_product(&tmp, &am, &am, mont, ctx, fixed_prime_bits))
                 goto err;
             if (!MOD_EXP_CTIME_COPY_TO_PREBUF(&tmp, top, powerbuf, 2,
                     window))
                 goto err;
             for (i = 3; i < numPowers; i++) {
                 /* Calculate a^i = a^(i-1) * a */
-                if (!bn_mul_mont_fixed_top(&tmp, &am, &tmp, mont, ctx))
+                if (!exp_mont_product(&tmp, &am, &tmp, mont, ctx, fixed_prime_bits))
                     goto err;
                 if (!MOD_EXP_CTIME_COPY_TO_PREBUF(&tmp, top, powerbuf, i,
                         window))
@@ -1088,7 +1101,7 @@ int bn_mod_exp_mont_fixed_top(BIGNUM *rr, const BIGNUM *a, const BIGNUM *p,
 
             /* Square the result window-size times */
             for (i = 0; i < window; i++)
-                if (!bn_mul_mont_fixed_top(&tmp, &tmp, &tmp, mont, ctx))
+                if (!exp_mont_product(&tmp, &tmp, &tmp, mont, ctx, fixed_prime_bits))
                     goto err;
 
             /*
@@ -1111,7 +1124,7 @@ int bn_mod_exp_mont_fixed_top(BIGNUM *rr, const BIGNUM *a, const BIGNUM *p,
                 goto err;
 
             /* Multiply the result into the intermediate result */
-            if (!bn_mul_mont_fixed_top(&tmp, &tmp, &am, mont, ctx))
+            if (!exp_mont_product(&tmp, &tmp, &am, mont, ctx, fixed_prime_bits))
                 goto err;
         }
     }
@@ -1126,7 +1139,8 @@ int bn_mod_exp_mont_fixed_top(BIGNUM *rr, const BIGNUM *a, const BIGNUM *p,
         am.d[0] = 1; /* borrow am */
         for (i = 1; i < top; i++)
             am.d[i] = 0;
-        if (!BN_mod_mul_montgomery(rr, &tmp, &am, mont, ctx))
+        if (!(fixed_prime_bits ? ossl_mlx_mont_mul(rr, &tmp, &am, mont, ctx)
+                           : BN_mod_mul_montgomery(rr, &tmp, &am, mont, ctx)))
             goto err;
     } else
 #endif
@@ -1142,6 +1156,18 @@ err:
     }
     BN_CTX_end(ctx);
     return ret;
+}
+
+int bn_mod_exp_mont_fixed_top(BIGNUM *rr, const BIGNUM *a, const BIGNUM *p,
+    const BIGNUM *m, BN_CTX *ctx, BN_MONT_CTX *mont)
+{
+    return mod_exp_mont_fixed_top(rr, a, p, m, ctx, mont, 0);
+}
+
+int ossl_bn_mod_exp_prime1024_fixed(BIGNUM *rr, const BIGNUM *a, const BIGNUM *p,
+    const BIGNUM *m, BN_CTX *ctx, BN_MONT_CTX *mont)
+{
+    return mod_exp_mont_fixed_top(rr, a, p, m, ctx, mont, 1024);
 }
 
 int BN_mod_exp_mont_consttime(BIGNUM *rr, const BIGNUM *a, const BIGNUM *p,

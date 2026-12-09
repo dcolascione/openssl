@@ -400,7 +400,17 @@ static int test_pq_diff(void)
         && TEST_true(ossl_rsa_check_pminusq_diff(tmp, p, q, 202))
         && TEST_true(BN_set_word(p, 1 + 3))
         && TEST_true(BN_set_word(q, 1))
-        && TEST_true(ossl_rsa_check_pminusq_diff(tmp, p, q, 202));
+        && TEST_true(ossl_rsa_check_pminusq_diff(tmp, p, q, 202))
+        /* Three 1024-bit factors use the strict distance threshold 2^924. */
+        && TEST_true(BN_one(p))
+        && TEST_true(BN_set_bit(p, 1023))
+        && TEST_ptr(BN_copy(q, p))
+        && TEST_true(BN_set_bit(q, 924))
+        && TEST_int_eq(ossl_rsa_check_pminusq_diff(tmp, p, q, 2048), 0)
+        && TEST_int_eq(ossl_rsa_check_pminusq_diff(tmp, q, p, 2048), 0)
+        && TEST_true(BN_add_word(q, 2))
+        && TEST_int_eq(ossl_rsa_check_pminusq_diff(tmp, p, q, 2048), 1)
+        && TEST_int_eq(ossl_rsa_check_pminusq_diff(tmp, q, p, 2048), 1);
     BN_free(p);
     BN_free(q);
     BN_free(tmp);

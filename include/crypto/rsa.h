@@ -15,6 +15,11 @@
 #include <openssl/rsa.h>
 #include "crypto/types.h"
 
+#ifndef FIPS_MODULE
+/* Called on an exclusively owned key after its first private operation. */
+int ossl_rsa_promote_blinding_mt(RSA *rsa);
+#endif
+
 #define RSA_MIN_MODULUS_BITS 512
 
 #ifdef FIPS_MODULE
@@ -163,6 +168,8 @@ int ossl_rsa_padding_add_PKCS1_OAEP_mgf1_ex(OSSL_LIB_CTX *libctx,
     int plen, const EVP_MD *md,
     const EVP_MD *mgf1md);
 
+int ossl_rsa_check_pminusq_diff(BIGNUM *diff, const BIGNUM *p, const BIGNUM *q,
+    int nbits);
 int ossl_rsa_validate_public(const RSA *key);
 int ossl_rsa_validate_private(const RSA *key);
 int ossl_rsa_validate_pairwise(const RSA *key);

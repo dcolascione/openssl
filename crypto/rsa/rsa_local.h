@@ -95,6 +95,13 @@ struct rsa_st {
     CRYPTO_RWLOCK *lock;
 
     int dirty_cnt;
+    /* Borrowed from blindings_sa, published before the key is shared. */
+    BN_BLINDING *shared_blinding;
+#ifndef FIPS_MODULE
+    /* Private implicit-rejection seed for RSA3072MLKEM768. */
+    uint8_t s_reject[32];
+    unsigned int hybrid_kem_private;
+#endif
 };
 
 struct rsa_meth_st {
@@ -162,8 +169,6 @@ int ossl_rsa_multip_calc_product(RSA *rsa);
 int ossl_rsa_multip_cap(int bits);
 
 int ossl_rsa_sp800_56b_validate_strength(int nbits, int strength);
-int ossl_rsa_check_pminusq_diff(BIGNUM *diff, const BIGNUM *p, const BIGNUM *q,
-    int nbits);
 int ossl_rsa_get_lcm(BN_CTX *ctx, const BIGNUM *p, const BIGNUM *q,
     BIGNUM *lcm, BIGNUM *gcd, BIGNUM *p1, BIGNUM *q1,
     BIGNUM *p1q1);

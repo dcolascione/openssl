@@ -13,6 +13,7 @@
 
 /* Packet trace support for OpenSSL */
 #include "internal/nelem.h"
+#include "internal/tlsgroups.h"
 #include "internal/ssl_unwrap.h"
 #include "internal/quic_trace.h"
 
@@ -564,6 +565,7 @@ static const ssl_trace_tbl ssl_groups_tbl[] = {
     { 4590, "curveSM2MLKEM768" },
     { 25497, "X25519Kyber768Draft00" },
     { 25498, "SecP256r1Kyber768Draft00" },
+    { OSSL_TLS_GROUP_ID_RSA3072MLKEM768, "RSA3072MLKEM768" },
     { 0xFF01, "arbitrary_explicit_prime_curves" },
     { 0xFF02, "arbitrary_explicit_char2_curves" }
 };

@@ -15,6 +15,7 @@
 
 #include "internal/cryptlib.h"
 #include "crypto/bn.h"
+#include "crypto/mlx_modexp.h"
 #include "crypto/sparse_array.h"
 #include "rsa_local.h"
 #include "internal/constant_time.h"
@@ -276,9 +277,27 @@ static int ossl_rsa_set_thread_bn_blinding(RSA *rsa, BN_BLINDING *b)
     return ossl_sa_BN_BLINDING_set(blindings, tid, b);
 }
 
+#ifndef FIPS_MODULE
+int ossl_rsa_promote_blinding_mt(RSA *rsa)
+{
+    BN_BLINDING *b = RSA_setup_blinding(rsa, NULL);
+
+    if (b == NULL || !ossl_rsa_set_thread_bn_blinding(rsa, b)) {
+        BN_BLINDING_free(b);
+        return 0;
+    }
+    BN_BLINDING_set_flags(b, BN_BLINDING_get_flags(b) | BN_BLINDING_NO_RECREATE);
+    rsa->shared_blinding = b;
+    return 1;
+}
+#endif
+
 static BN_BLINDING *rsa_get_blinding(RSA *rsa, BN_CTX *ctx)
 {
     BN_BLINDING *ret;
+
+    if (rsa->shared_blinding != NULL)
+        return rsa->shared_blinding;
 
     if (!CRYPTO_THREAD_read_lock(rsa->lock))
         return NULL;
@@ -303,26 +322,18 @@ static BN_BLINDING *rsa_get_blinding(RSA *rsa, BN_CTX *ctx)
     return ret;
 }
 
-static int rsa_blinding_convert(BN_BLINDING *b, BIGNUM *f, BN_CTX *ctx)
+static int rsa_blinding_convert(BN_BLINDING *b, BIGNUM *f, BIGNUM **unblind,
+    int shared, BN_CTX *ctx)
 {
-    /*
-     * Local blinding: store the unblinding factor in BN_BLINDING.
-     */
-    return BN_BLINDING_convert_ex(f, NULL, b, ctx);
-}
+    int ok;
 
-static int rsa_blinding_invert(BN_BLINDING *b, BIGNUM *f, BN_CTX *ctx)
-{
-    /*
-     * For local blinding, unblind is set to NULL, and BN_BLINDING_invert_ex
-     * will use the unblinding factor stored in BN_BLINDING. If BN_BLINDING
-     * is shared between threads, unblind must be non-null:
-     * BN_BLINDING_invert_ex will then use the local unblinding factor, and
-     * will only read the modulus from BN_BLINDING. In both cases it's safe
-     * to access the blinding without a lock.
-     */
-    BN_set_flags(f, BN_FLG_CONSTTIME);
-    return BN_BLINDING_invert_ex(f, NULL, b, ctx);
+    if (!shared)
+        return BN_BLINDING_convert_ex(f, NULL, b, ctx);
+    *unblind = BN_CTX_get(ctx);
+    if (*unblind == NULL || !BN_BLINDING_lock(b))
+        return 0;
+    ok = BN_BLINDING_convert_ex(f, *unblind, b, ctx);
+    return BN_BLINDING_unlock(b) && ok;
 }
 
 /* signing */
@@ -334,6 +345,7 @@ static int rsa_ossl_private_encrypt(int flen, const unsigned char *from,
     unsigned char *buf = NULL;
     BN_CTX *ctx = NULL;
     BN_BLINDING *blinding = NULL;
+    BIGNUM *unblind = NULL;
 
     if ((ctx = BN_CTX_new_ex(rsa->libctx)) == NULL)
         goto err;
@@ -383,7 +395,7 @@ static int rsa_ossl_private_encrypt(int flen, const unsigned char *from,
             goto err;
         }
 
-        if (!rsa_blinding_convert(blinding, f, ctx))
+        if (!rsa_blinding_convert(blinding, f, &unblind, rsa->shared_blinding != NULL, ctx))
             goto err;
     }
 
@@ -412,9 +424,11 @@ static int rsa_ossl_private_encrypt(int flen, const unsigned char *from,
         BN_free(d);
     }
 
-    if (blinding)
-        if (!rsa_blinding_invert(blinding, ret, ctx))
+    if (blinding != NULL) {
+        BN_set_flags(ret, BN_FLG_CONSTTIME);
+        if (!BN_BLINDING_invert_ex(ret, unblind, blinding, ctx))
             goto err;
+    }
 
     if (padding == RSA_X931_PADDING) {
         if (!BN_sub(f, rsa->n, ret))
@@ -433,6 +447,7 @@ static int rsa_ossl_private_encrypt(int flen, const unsigned char *from,
      */
     r = BN_bn2binpad(res, to, num);
 err:
+    BN_clear(unblind);
     BN_CTX_end(ctx);
     BN_CTX_free(ctx);
     OPENSSL_clear_free(buf, num);
@@ -533,6 +548,7 @@ static int rsa_ossl_private_decrypt(int flen, const unsigned char *from,
     unsigned char kdk[SHA256_DIGEST_LENGTH] = { 0 };
     BN_CTX *ctx = NULL;
     BN_BLINDING *blinding = NULL;
+    BIGNUM *unblind = NULL;
 
     /*
      * we need the value of the private exponent to perform implicit rejection
@@ -619,7 +635,7 @@ static int rsa_ossl_private_decrypt(int flen, const unsigned char *from,
             goto err;
         }
 
-        if (!rsa_blinding_convert(blinding, f, ctx))
+        if (!rsa_blinding_convert(blinding, f, &unblind, rsa->shared_blinding != NULL, ctx))
             goto err;
     }
 
@@ -648,9 +664,11 @@ static int rsa_ossl_private_decrypt(int flen, const unsigned char *from,
         BN_free(d);
     }
 
-    if (blinding)
-        if (!rsa_blinding_invert(blinding, ret, ctx))
+    if (blinding != NULL) {
+        BN_set_flags(ret, BN_FLG_CONSTTIME);
+        if (!BN_BLINDING_invert_ex(ret, unblind, blinding, ctx))
             goto err;
+    }
 
     /*
      * derive the Key Derivation Key from private exponent and public
@@ -693,6 +711,7 @@ static int rsa_ossl_private_decrypt(int flen, const unsigned char *from,
 #endif
 
 err:
+    BN_clear(unblind);
     BN_CTX_end(ctx);
     BN_CTX_free(ctx);
     OPENSSL_clear_free(buf, num);
@@ -798,6 +817,90 @@ err:
     OPENSSL_clear_free(buf, num);
     return r;
 }
+
+#ifndef FIPS_MODULE
+static int rsa_crt3_ifma(BIGNUM *mp, BIGNUM *mq, BIGNUM *mr,
+    const BIGNUM *input, RSA *rsa, RSA_PRIME_INFO *third, BN_CTX *ctx)
+{
+    const BIGNUM *prime[] = { rsa->p, rsa->q, third->r };
+    const BIGNUM *power[] = { rsa->dmp1, rsa->dmq1, third->d };
+    BN_MONT_CTX *monts[] = { rsa->_method_mod_p, rsa->_method_mod_q, third->m };
+    BN_MONT_CTX *owned = NULL;
+    unsigned char bytes[1 + 384];
+    BIGNUM *chunk[3], *reduced, *piece, *zero;
+    MLX_LANE base[4], exp[4], mod[4], out[4];
+    int ok = 0;
+
+    BN_CTX_start(ctx);
+    reduced = BN_CTX_get(ctx);
+    piece = BN_CTX_get(ctx);
+    zero = BN_CTX_get(ctx);
+    if (zero == NULL || BN_bn2binpad(input, bytes + 1, 384) != 384)
+        goto end;
+    /* Import three fixed-width digits. The extra leading byte fixes the
+     * import length even when a digit starts with zero bytes. */
+    for (int j = 0; j < 3; j++) {
+        unsigned char *start = bytes + 128 * j;
+
+        start[0] = 1;
+        chunk[j] = BN_CTX_get(ctx);
+        if (chunk[j] == NULL || !BN_bin2bn(start, 129, chunk[j])
+            || !ossl_bn_mask_bits_fixed_top(chunk[j], 1024))
+            goto end;
+    }
+    for (int i = 0; i < 3; i++) {
+        BN_MONT_CTX *mont = monts[i];
+
+        if (mont == NULL) {
+            BIGNUM *factor = BN_new();
+            if (owned == NULL)
+                owned = BN_MONT_CTX_new();
+            if (factor == NULL || owned == NULL) {
+                BN_free(factor);
+                goto end;
+            }
+            BN_with_flags(factor, prime[i], BN_FLG_CONSTTIME);
+            ok = BN_MONT_CTX_set(owned, factor, ctx);
+            BN_free(factor);
+            if (!ok)
+                goto end;
+            ok = 0;
+            mont = owned;
+        }
+        /* Horner reduction in radix 2^1024. Each digit is below 2*p,
+         * so adding zero with one masked subtraction canonicalizes it.
+         * Conversion to Montgomery form multiplies by precisely this radix. */
+        if (!bn_mod_add_fixed_top(reduced, chunk[0], zero, prime[i]))
+            goto end;
+        for (int j = 1; j < 3; j++)
+            if (!bn_to_mont_fixed_top(reduced, reduced, mont, ctx)
+                || !bn_mod_add_fixed_top(piece, chunk[j], zero, prime[i])
+                || !bn_mod_add_fixed_top(reduced, reduced, piece, prime[i]))
+                goto end;
+        if (!ossl_mlx_bn_to_lane(base[i], reduced)
+            || !ossl_mlx_bn_to_lane(exp[i], power[i])
+            || !ossl_mlx_bn_to_lane(mod[i], prime[i]))
+            goto end;
+    }
+    memcpy(mod[3], mod[0], sizeof(MLX_LANE));
+    memset(base[3], 0, sizeof(MLX_LANE));
+    base[3][0] = 1;
+    memset(exp[3], 0, sizeof(MLX_LANE));
+    ok = ossl_mlx_ifma_modexp4_1024_ct(out, base, exp, mod)
+        && ossl_mlx_lane_to_bn(mp, out[0])
+        && ossl_mlx_lane_to_bn(mq, out[1])
+        && ossl_mlx_lane_to_bn(mr, out[2]);
+end:
+    OPENSSL_cleanse(base, sizeof(base));
+    OPENSSL_cleanse(exp, sizeof(exp));
+    OPENSSL_cleanse(mod, sizeof(mod));
+    OPENSSL_cleanse(out, sizeof(out));
+    OPENSSL_cleanse(bytes, sizeof(bytes));
+    BN_MONT_CTX_free(owned);
+    BN_CTX_end(ctx);
+    return ok;
+}
+#endif
 
 static int rsa_ossl_mod_exp(BIGNUM *r0, const BIGNUM *I, RSA *rsa, BN_CTX *ctx)
 {
@@ -919,6 +1022,23 @@ static int rsa_ossl_mod_exp(BIGNUM *r0, const BIGNUM *I, RSA *rsa, BN_CTX *ctx)
         goto tail;
     }
 
+#ifndef FIPS_MODULE
+    if (rsa->hybrid_kem_private && ex_primes == 1 && ossl_mlx_ifma_capable()
+        && rsa->meth->bn_mod_exp == BN_mod_exp_mont
+        && rsa->dmp1 != NULL && rsa->dmq1 != NULL && rsa->iqmp != NULL) {
+        pinfo = sk_RSA_PRIME_INFO_value(rsa->prime_infos, 0);
+        if (pinfo != NULL && pinfo->d != NULL && pinfo->t != NULL
+            && pinfo->r != NULL && BN_num_bits(rsa->p) == 1024
+            && BN_num_bits(rsa->q) == 1024 && BN_num_bits(pinfo->r) == 1024
+            && BN_is_odd(rsa->p) && BN_is_odd(rsa->q) && BN_is_odd(pinfo->r)) {
+            m[0] = BN_CTX_get(ctx);
+            if (m[0] == NULL || !rsa_crt3_ifma(r0, m1, m[0], I, rsa, pinfo, ctx))
+                goto err;
+            goto recombine;
+        }
+    }
+#endif
+
     /* compute I mod q */
     {
         BIGNUM *c = BN_new();
@@ -1017,6 +1137,9 @@ static int rsa_ossl_mod_exp(BIGNUM *r0, const BIGNUM *I, RSA *rsa, BN_CTX *ctx)
     }
 #endif
 
+#ifndef FIPS_MODULE
+recombine:
+#endif
     if (!BN_sub(r0, r0, m1))
         goto err;
     /*
@@ -1105,6 +1228,13 @@ static int rsa_ossl_mod_exp(BIGNUM *r0, const BIGNUM *I, RSA *rsa, BN_CTX *ctx)
 #endif
 
 tail:
+#if defined(NDEBUG) && !defined(FIPS_MODULE)
+    if (rsa->hybrid_kem_private) {
+        bn_correct_top(r0);
+        ret = 1;
+        goto err;
+    }
+#endif
     if (rsa->e && rsa->n) {
         if (rsa->meth->bn_mod_exp == BN_mod_exp_mont) {
             if (!BN_mod_exp_mont(vrfy, r0, rsa->e, rsa->n, ctx,

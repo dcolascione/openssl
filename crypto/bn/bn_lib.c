@@ -424,6 +424,37 @@ typedef enum { BIG,
 typedef enum { SIGNED,
     UNSIGNED } signedness_t;
 
+/* Import a public, limb-aligned width, including all leading zero bytes. */
+int ossl_bn_import_fixed(BIGNUM *out, const unsigned char *in, size_t bytes)
+{
+    size_t count = bytes / BN_BYTES;
+
+    if (bytes % BN_BYTES != 0 || count > INT_MAX
+        || bn_wexpand(out, (int)count) == NULL)
+        return 0;
+    for (size_t i = 0; i < count; i++) {
+        BN_ULONG w = 0;
+
+        for (size_t j = 0; j < BN_BYTES; j++)
+            w |= (BN_ULONG)in[bytes - 1 - i * BN_BYTES - j] << (8 * j);
+        out->d[i] = w;
+    }
+    out->top = (int)count;
+    out->neg = 0;
+    out->flags |= BN_FLG_FIXED_TOP;
+    return 1;
+}
+
+/* Export an unsigned value whose stored width is already public. */
+int ossl_bn_export_fixed(const BIGNUM *a, unsigned char *out, size_t bytes)
+{
+    if (bytes % BN_BYTES != 0 || bytes / BN_BYTES != (size_t)a->top || a->neg)
+        return 0;
+    for (size_t i = 0; i < bytes; i++)
+        out[bytes - 1 - i] = (unsigned char)(a->d[i / BN_BYTES] >> (8 * (i % BN_BYTES)));
+    return 1;
+}
+
 static BIGNUM *bin2bn(const unsigned char *s, int len, BIGNUM *ret,
     endianness_t endianness, signedness_t signedness)
 {

@@ -4607,6 +4607,25 @@ static BIO *get_sslkeylog_bio(const char *keylogfile)
 }
 #endif
 
+int SSL_CTX_set_mlx_pool_config(SSL_CTX *ctx, const MLX_POOL_CONFIG *config)
+{
+    EVP_PKEY *old;
+
+    if (ctx == NULL || config == NULL
+        || config->max_memory_bytes < MLX_POOL_MIN_MEMORY_BYTES) {
+        ERR_raise(ERR_LIB_SSL, ERR_R_PASSED_INVALID_ARGUMENT);
+        return 0;
+    }
+    if (!CRYPTO_THREAD_write_lock(ctx->lock))
+        return 0;
+    old = ctx->mlx_pool_template;
+    ctx->mlx_pool_template = NULL;
+    ctx->mlx_pool_config = *config;
+    CRYPTO_THREAD_unlock(ctx->lock);
+    EVP_PKEY_free(old);
+    return 1;
+}
+
 SSL_CTX *SSL_CTX_new_ex(OSSL_LIB_CTX *libctx, const char *propq,
     const SSL_METHOD *meth)
 {
@@ -4657,6 +4676,10 @@ SSL_CTX *SSL_CTX_new_ex(OSSL_LIB_CTX *libctx, const char *propq,
 #endif
 
     ret->libctx = libctx;
+    {
+        static const MLX_POOL_CONFIG defaults = MLX_POOL_CONFIG_DEFAULT;
+        ret->mlx_pool_config = defaults;
+    }
     if (propq != NULL) {
         ret->propq = OPENSSL_strdup(propq);
         if (ret->propq == NULL)
@@ -4995,6 +5018,7 @@ void SSL_CTX_free(SSL_CTX *a)
     }
 #endif
 
+    EVP_PKEY_free(a->mlx_pool_template);
     X509_VERIFY_PARAM_free(a->param);
     dane_ctx_final(&a->dane);
 

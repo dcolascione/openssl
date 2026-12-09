@@ -576,6 +576,7 @@ static const OSSL_ALGORITHM deflt_asym_kem[] = {
     { PROV_NAMES_EC, "provider=default", ossl_ec_asym_kem_functions },
 #endif
 #ifndef OPENSSL_NO_ML_KEM
+    { PROV_NAMES_RSA3072MLKEM768, "provider=default", ossl_mlx_kem_asym_kem_functions },
     { PROV_NAMES_ML_KEM_512, "provider=default", ossl_ml_kem_asym_kem_functions },
     { PROV_NAMES_ML_KEM_768, "provider=default", ossl_ml_kem_asym_kem_functions },
     { PROV_NAMES_ML_KEM_1024, "provider=default", ossl_ml_kem_asym_kem_functions },
@@ -666,6 +667,8 @@ static const OSSL_ALGORITHM deflt_keymgmt[] = {
         PROV_DESCS_LMS },
 #endif
 #ifndef OPENSSL_NO_ML_KEM
+    { PROV_NAMES_RSA3072MLKEM768, "provider=default", ossl_mlx_rsa3072_kem_kmgmt_functions,
+        "RSA-KEM-3072 + ML-KEM-768 TLS hybrid" },
     { PROV_NAMES_ML_KEM_512, "provider=default", ossl_ml_kem_512_keymgmt_functions,
         PROV_DESCS_ML_KEM_512 },
     { PROV_NAMES_ML_KEM_768, "provider=default", ossl_ml_kem_768_keymgmt_functions,

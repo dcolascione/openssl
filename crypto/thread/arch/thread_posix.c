@@ -7,10 +7,12 @@
  * https://www.openssl.org/source/license.html
  */
 
+#ifndef _GNU_SOURCE
+# define _GNU_SOURCE
+#endif
 #include <internal/thread_arch.h>
 
 #if defined(OPENSSL_THREADS_POSIX)
-#define _GNU_SOURCE
 #include <errno.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -152,18 +154,36 @@ void ossl_crypto_mutex_free(CRYPTO_MUTEX **mutex)
     *mutex = NULL;
 }
 
+static CRYPTO_CONDVAR *condvar_new(const pthread_condattr_t *attr)
+{
+    pthread_cond_t *cv = OPENSSL_zalloc(sizeof(*cv));
+
+    if (cv != NULL && pthread_cond_init(cv, attr) != 0) {
+        OPENSSL_free(cv);
+        cv = NULL;
+    }
+    return (CRYPTO_CONDVAR *)cv;
+}
+
 CRYPTO_CONDVAR *ossl_crypto_condvar_new(void)
 {
-    pthread_cond_t *cv_p;
-
-    if ((cv_p = OPENSSL_zalloc(sizeof(*cv_p))) == NULL)
-        return NULL;
-    if (pthread_cond_init(cv_p, NULL) != 0) {
-        OPENSSL_free(cv_p);
-        return NULL;
-    }
-    return (CRYPTO_CONDVAR *)cv_p;
+    return condvar_new(NULL);
 }
+
+#ifdef OSSL_CONDVAR_HAS_MONOTONIC
+CRYPTO_CONDVAR *ossl_crypto_condvar_new_monotonic(void)
+{
+    CRYPTO_CONDVAR *cv = NULL;
+    pthread_condattr_t attr;
+
+    if (pthread_condattr_init(&attr) == 0) {
+        if (pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0)
+            cv = condvar_new(&attr);
+        pthread_condattr_destroy(&attr);
+    }
+    return cv;
+}
+#endif
 
 void ossl_crypto_condvar_wait(CRYPTO_CONDVAR *cv, CRYPTO_MUTEX *mutex)
 {

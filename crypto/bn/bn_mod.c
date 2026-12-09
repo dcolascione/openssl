@@ -10,6 +10,7 @@
 #include "internal/cryptlib.h"
 #include "internal/nelem.h"
 #include "bn_local.h"
+#include "internal/constant_time.h"
 
 int BN_nnmod(BIGNUM *r, const BIGNUM *a, const BIGNUM *m, BN_CTX *ctx)
 {
@@ -154,8 +155,7 @@ int bn_mod_sub_fixed_top(BIGNUM *r, const BIGNUM *a, const BIGNUM *b,
         mask = (BN_ULONG)0 - ((i - b->top) >> (8 * sizeof(i) - 1));
         tb = bp[bi] & mask;
         rp[i] = ta - tb - borrow;
-        if (ta != tb)
-            borrow = (ta < tb);
+        borrow = (ta < tb) | (borrow & constant_time_eq_bn(ta, tb));
 
         i++;
         ai += (i - a->dmax) >> (8 * sizeof(i) - 1);

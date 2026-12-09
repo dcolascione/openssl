@@ -31,6 +31,7 @@ use OpenSSL::stackhash qw(generate_stack_macros generate_const_stack_macros);
 #include <openssl/opensslconf.h>
 #include <openssl/comp.h>
 #include <openssl/bio.h>
+#include <openssl/mlx_pool.h>
 #ifndef OPENSSL_NO_DEPRECATED_1_1_0
 #include <openssl/x509.h>
 #include <openssl/crypto.h>
@@ -1624,6 +1625,7 @@ __owur SSL_CTX *SSL_CTX_new_ex(OSSL_LIB_CTX *libctx, const char *propq,
     const SSL_METHOD *meth);
 int SSL_CTX_up_ref(SSL_CTX *ctx);
 void SSL_CTX_free(SSL_CTX *);
+__owur int SSL_CTX_set_mlx_pool_config(SSL_CTX *ctx, const MLX_POOL_CONFIG *config);
 __owur long SSL_CTX_set_timeout(SSL_CTX *ctx, long t);
 __owur long SSL_CTX_get_timeout(const SSL_CTX *ctx);
 __owur X509_STORE *SSL_CTX_get_cert_store(const SSL_CTX *);

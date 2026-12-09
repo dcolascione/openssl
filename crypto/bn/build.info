@@ -1,4 +1,6 @@
 LIBS=../../libcrypto
+SOURCE[../../libcrypto]=mlx_modexp.c
+DEPEND[mlx_modexp.o]=mlx_power4.h
 
 $BNASM=bn_asm.c
 IF[{- !$disabled{asm} -}]
@@ -112,7 +114,7 @@ IF[{- !$disabled{asm} -}]
   ENDIF
 ENDIF
 
-$COMMON=bn_add.c bn_div.c bn_exp.c bn_lib.c bn_ctx.c bn_mul.c \
+$COMMON=bn_add.c bn_div.c bn_exp.c bn_lib.c bn_ctx.c bn_mul.c mlx_mont.c \
         bn_mod.c bn_conv.c bn_rand.c bn_shift.c bn_word.c bn_blind.c \
         bn_kron.c bn_sqrt.c bn_gcd.c bn_prime.c bn_sqr.c \
         bn_recp.c bn_mont.c bn_mpi.c bn_exp2.c bn_gf2m.c bn_nist.c \

@@ -494,6 +494,28 @@ int BN_mul(BIGNUM *r, const BIGNUM *a, const BIGNUM *b, BN_CTX *ctx)
     return ret;
 }
 
+/* Schoolbook product for secret fixed-width operands. The destination is
+ * separate so the inner word multiply-add can write directly to it. */
+int ossl_bn_mul_normal_fixed_top(BIGNUM *r, const BIGNUM *a, const BIGNUM *b)
+{
+    int top;
+
+    if (r == a || r == b || a->top > INT_MAX - b->top)
+        return 0;
+    if (a->top == 0 || b->top == 0) {
+        BN_zero(r);
+        return 1;
+    }
+    top = a->top + b->top;
+    if (bn_wexpand(r, top) == NULL)
+        return 0;
+    bn_mul_normal(r->d, a->d, a->top, b->d, b->top);
+    r->top = top;
+    r->neg = a->neg ^ b->neg;
+    r->flags |= BN_FLG_FIXED_TOP;
+    return 1;
+}
+
 int bn_mul_fixed_top(BIGNUM *r, const BIGNUM *a, const BIGNUM *b, BN_CTX *ctx)
 {
     int ret = 0;

@@ -72,11 +72,22 @@ int bn_set_words(BIGNUM *a, const BN_ULONG *words, int num_words);
  * is constant-time by itself. They all have pre-conditions, consult source
  * code...
  */
+int ossl_bn_import_fixed(BIGNUM *out, const unsigned char *in, size_t bytes);
+int ossl_bn_export_fixed(const BIGNUM *a, unsigned char *out, size_t bytes);
+int ossl_mlx_blind_generate(BIGNUM *a, BIGNUM *ai, const BIGNUM *n,
+    BN_MONT_CTX *mont, BN_CTX *ctx);
+/* Prevalidated odd 1024-bit prime m, reduced fixed-width base, and matching mont. */
+int ossl_bn_mod_exp_prime1024_fixed(BIGNUM *out, const BIGNUM *base,
+    const BIGNUM *exp, const BIGNUM *mod, BN_CTX *ctx, BN_MONT_CTX *mont);
 int bn_mul_mont_fixed_top(BIGNUM *r, const BIGNUM *a, const BIGNUM *b,
     BN_MONT_CTX *mont, BN_CTX *ctx);
 int bn_mod_exp_mont_fixed_top(BIGNUM *rr, const BIGNUM *a, const BIGNUM *p,
     const BIGNUM *m, BN_CTX *ctx,
     BN_MONT_CTX *in_mont);
+int ossl_mlx_mont_prepare(BN_MONT_CTX *mont);
+int ossl_mlx_mont_mul(BIGNUM *r, const BIGNUM *a, const BIGNUM *b,
+    BN_MONT_CTX *mont, BN_CTX *ctx);
+int ossl_mlx_to_mont(BIGNUM *r, const BIGNUM *a, BN_MONT_CTX *mont, BN_CTX *ctx);
 int bn_to_mont_fixed_top(BIGNUM *r, const BIGNUM *a, BN_MONT_CTX *mont,
     BN_CTX *ctx);
 int bn_from_mont_fixed_top(BIGNUM *r, const BIGNUM *a, BN_MONT_CTX *mont,
@@ -86,6 +97,7 @@ int bn_mod_add_fixed_top(BIGNUM *r, const BIGNUM *a, const BIGNUM *b,
 int bn_mod_sub_fixed_top(BIGNUM *r, const BIGNUM *a, const BIGNUM *b,
     const BIGNUM *m);
 int bn_mul_fixed_top(BIGNUM *r, const BIGNUM *a, const BIGNUM *b, BN_CTX *ctx);
+int ossl_bn_mul_normal_fixed_top(BIGNUM *r, const BIGNUM *a, const BIGNUM *b);
 int bn_sqr_fixed_top(BIGNUM *r, const BIGNUM *a, BN_CTX *ctx);
 int bn_lshift_fixed_top(BIGNUM *r, const BIGNUM *a, int n);
 int bn_rshift_fixed_top(BIGNUM *r, const BIGNUM *a, int n);

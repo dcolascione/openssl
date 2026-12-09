@@ -152,6 +152,7 @@ void RSA_free(RSA *r)
 #endif
 
 #ifndef FIPS_MODULE
+    OPENSSL_cleanse(r->s_reject, sizeof(r->s_reject));
     RSA_PSS_PARAMS_free(r->pss);
     sk_RSA_PRIME_INFO_pop_free(r->prime_infos, ossl_rsa_multip_info_free);
 #endif

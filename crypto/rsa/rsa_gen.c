@@ -414,7 +414,17 @@ static int rsa_multiprime_keygen(RSA *rsa, int bits, int primes,
                             j - 2)
                                          ->r;
 
-                    if (!BN_cmp(prime, prev_prime)) {
+                    if (bits == 3072 && primes == 3) {
+                        /* Each 1024-bit factor must be more than 2^924
+                         * away from every factor already accepted. */
+                        int separated = ossl_rsa_check_pminusq_diff(r2, prime,
+                            prev_prime, 2 * bitsr[i]);
+
+                        if (separated < 0)
+                            goto err;
+                        if (separated == 0)
+                            goto redo;
+                    } else if (BN_cmp(prime, prev_prime) == 0) {
                         goto redo;
                     }
                 }

@@ -71,6 +71,9 @@
 #define OSSL_TLS_GROUP_ID_SecP384r1MLKEM1024 0x11ED
 #define OSSL_TLS_GROUP_ID_curveSM2MLKEM768 0x11EE
 
+/* Private-use TLS 1.3 group */
+#define OSSL_TLS_GROUP_ID_RSA3072MLKEM768 0xFEFF
+
 /*
  * RFC 7919: "Codepoints ... between 256 and 511, inclusive ... are set aside
  * for FFDHE groups"

@@ -43,6 +43,11 @@ void ossl_crypto_mutex_unlock(CRYPTO_MUTEX *mutex);
 void ossl_crypto_mutex_free(CRYPTO_MUTEX **mutex);
 
 CRYPTO_CONDVAR *ossl_crypto_condvar_new(void);
+#if defined(OPENSSL_THREADS_POSIX) && defined(__linux__) \
+    && (!defined(__ANDROID_API__) || __ANDROID_API__ >= 21)
+# define OSSL_CONDVAR_HAS_MONOTONIC
+CRYPTO_CONDVAR *ossl_crypto_condvar_new_monotonic(void);
+#endif
 void ossl_crypto_condvar_wait(CRYPTO_CONDVAR *cv, CRYPTO_MUTEX *mutex);
 void ossl_crypto_condvar_wait_timeout(CRYPTO_CONDVAR *cv, CRYPTO_MUTEX *mutex,
     OSSL_TIME deadline);

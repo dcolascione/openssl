@@ -43,10 +43,20 @@ IF[{- !$disabled{ec} -}]
 ENDIF
 
 IF[{- !$disabled{'ml-kem'} -}]
-  IF[{- !$disabled{ec} -}]
-    SOURCE[$TLS_ML_KEM_HYBRID_GOAL]=mlx_kmgmt.c
-  ENDIF
+  SOURCE[$TLS_ML_KEM_HYBRID_GOAL]=mlx_kmgmt.c
   SOURCE[$ML_KEM_GOAL]=ml_kem_kmgmt.c
+  SOURCE[../../libdefault.a]=mlx_prime.c mlx_ifma.c mlx_takagi_key.c mlx_record.c mlx_epoch.c mlx_pool.c
+  SOURCE[../../libdefault.a]=mlx_braid.c
+  IF[{- !$disabled{asm} && ($target{asm_arch} // '') eq 'x86_64' && ($target{perlasm_scheme} // '') eq 'elf' && $config{target} =~ /^linux-x86_64/ -}]
+    SOURCE[../../libdefault.a]=mlx_braid_asm.S mlx_braid_mr.c
+    DEFINE[../../libdefault.a]=MLX_BRAID_ASM
+    GENERATE[mlx_braid_asm.S]=mlx_braid_x86_64.pl
+    DEPEND[mlx_braid_asm.S]=../../../crypto/perlasm/x86_64-xlate.pl
+    DEPEND[mlx_braid_mr.o]=../../../crypto/bn/mlx_power4.h mlx_braid_local.h
+  ENDIF
+  DEPEND[mlx_prime.o]=mlx_prime_gaps.h
+  DEPEND[mlx_takagi_key.o mlx_pool.o]=mlx_prime.h mlx_backend.h
+  GENERATE[mlx_prime_gaps.h]=mlx_prime_gaps.pl
   DEPEND[ml_kem_kmgmt.o]=../../common/include/prov/der_hkdf.h ../../common/include/prov/der_wrap.h
 ENDIF
 

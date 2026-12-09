@@ -10,6 +10,10 @@
 #include "testutil.h"
 #include "helpers/ssltestlib.h"
 #include <openssl/objects.h>
+#include "internal/tlsgroups.h"
+#include "internal/thread_arch.h"
+#include "internal/packet.h"
+#include <openssl/err.h>
 
 #define TEST_true_or_end(a) \
     if (!TEST_true(a))      \
@@ -48,6 +52,11 @@ static const char *response_desc[] = {
 
 static char *cert = NULL;
 static char *privkey = NULL;
+#if !defined(OPENSSL_NO_ML_KEM) && !defined(OPENSSL_NO_THREAD_POOL) \
+    && !defined(OPENSSL_THREADS_NONE)
+# define TEST_MLX_POOL_SHAPES
+static char *trust_anchor;
+#endif
 
 struct tls13groupselection_test_st {
     const char *client_groups;
@@ -398,6 +407,14 @@ static const struct tls13groupselection_test_st tls13groupselection_tests[] = {
         "x25519:secp256r1",
         CLIENT_PREFERENCE,
         "secp256r1", SH },
+#ifndef OPENSSL_NO_ML_KEM
+    { "RSA3072MLKEM768", "RSA3072MLKEM768", CLIENT_PREFERENCE,
+        "RSA3072MLKEM768", SH },
+    { "*MLKEM768:RSA3072MLKEM768", "RSA3072MLKEM768", CLIENT_PREFERENCE,
+        "RSA3072MLKEM768", HRR },
+    { "RSA3072MLKEM768", "MLKEM768", CLIENT_PREFERENCE,
+        NEGOTIATION_FAILURE, INIT },
+#endif
 };
 
 static void server_response_check_cb(int write_p, int version,
@@ -611,12 +628,245 @@ static int tls13groupselection_test(int i)
     return testresult;
 }
 
+#ifdef TEST_MLX_POOL_SHAPES
+static int capture_mlx_share(SSL *ssl, int *alert, void *arg)
+{
+    const unsigned char *ext;
+    size_t len, wire_len;
+
+    /* One entry in the ClientHello key_share vector. */
+    if (!SSL_client_hello_get0_ext(ssl, TLSEXT_TYPE_key_share, &ext, &len)
+        || len < 6 || (((unsigned int)ext[2] << 8) | ext[3]) != OSSL_TLS_GROUP_ID_RSA3072MLKEM768)
+        goto bad;
+    wire_len = ((size_t)ext[4] << 8) | ext[5];
+    if (wire_len + 6 != len || (wire_len != 1568 && wire_len != 1952))
+        goto bad;
+    *(size_t *)arg = wire_len;
+    return SSL_CLIENT_HELLO_SUCCESS;
+bad:
+    *alert = SSL_AD_ILLEGAL_PARAMETER;
+    return SSL_CLIENT_HELLO_ERROR;
+}
+
+/* Adjust the length prefix immediately before a parsed field. */
+static void resize_prefix(unsigned char *dst, const unsigned char *src, PACKET field,
+    unsigned int width, size_t old_share, size_t new_share)
+{
+    size_t end = PACKET_data(&field) - src;
+    size_t len = PACKET_remaining(&field) - old_share + new_share;
+
+    while (width-- != 0) {
+        dst[--end] = (unsigned char)len;
+        len >>= 8;
+    }
+}
+
+static int resize_mlx_hello(BIO *bio, int client, size_t new_len)
+{
+    PACKET flight, record, body, exts, ext, list, share, tmp, reader;
+    const unsigned char *src;
+    unsigned char *dst = NULL;
+    long len = BIO_get_mem_data(bio, &src);
+    unsigned int type, group;
+    size_t old_len, off, total;
+    int ok = 0;
+
+    if (len <= 0 || !PACKET_buf_init(&flight, src, (size_t)len)
+        || !PACKET_get_1(&flight, &type) || type != SSL3_RT_HANDSHAKE
+        || !PACKET_forward(&flight, 2) || !PACKET_get_length_prefixed_2(&flight, &record))
+        return 0;
+    reader = record;
+    if (!PACKET_get_1(&reader, &type)
+        || type != (client ? SSL3_MT_CLIENT_HELLO : SSL3_MT_SERVER_HELLO)
+        || !PACKET_get_length_prefixed_3(&reader, &body))
+        return 0;
+    reader = body;
+    if (!PACKET_forward(&reader, 34) || !PACKET_get_length_prefixed_1(&reader, &tmp))
+        return 0;
+    if (client) {
+        if (!PACKET_get_length_prefixed_2(&reader, &tmp)
+            || !PACKET_get_length_prefixed_1(&reader, &tmp))
+            return 0;
+    } else if (!PACKET_forward(&reader, 3)) {
+        return 0;
+    }
+    if (!PACKET_as_length_prefixed_2(&reader, &exts))
+        return 0;
+    reader = exts;
+    do {
+        if (!PACKET_get_net_2(&reader, &type) || !PACKET_get_length_prefixed_2(&reader, &ext))
+            return 0;
+    } while (type != TLSEXT_TYPE_key_share);
+    reader = ext;
+    if (client) {
+        if (!PACKET_as_length_prefixed_2(&reader, &list))
+            return 0;
+        reader = list;
+    }
+    if (!PACKET_get_net_2(&reader, &group) || group != OSSL_TLS_GROUP_ID_RSA3072MLKEM768
+        || !PACKET_as_length_prefixed_2(&reader, &share))
+        return 0;
+    old_len = PACKET_remaining(&share);
+    off = PACKET_data(&share) - src;
+    total = (size_t)len - old_len + new_len;
+    if ((dst = OPENSSL_zalloc(total)) == NULL)
+        return 0;
+    memcpy(dst, src, off + (new_len < old_len ? new_len : old_len));
+    memcpy(dst + off + new_len, src + off + old_len, len - off - old_len);
+    resize_prefix(dst, src, record, 2, old_len, new_len);
+    resize_prefix(dst, src, body, 3, old_len, new_len);
+    resize_prefix(dst, src, exts, 2, old_len, new_len);
+    resize_prefix(dst, src, ext, 2, old_len, new_len);
+    if (client)
+        resize_prefix(dst, src, list, 2, old_len, new_len);
+    resize_prefix(dst, src, share, 2, old_len, new_len);
+    ok = BIO_reset(bio) > 0 && BIO_write(bio, dst, (int)total) == (int)total;
+    OPENSSL_free(dst);
+    return ok;
+}
+
+static void capture_mlx_alert(int write_p, int version, int type, const void *data,
+    size_t len, SSL *ssl, void *arg)
+{
+    const unsigned char *alert = data;
+
+    if (write_p && type == SSL3_RT_ALERT && len == 2 && alert[0] == SSL3_AL_FATAL)
+        *(int *)arg = alert[1];
+}
+
+static int check_mlx_bad_share(SSL *receiver, int client_hello, size_t bad_len)
+{
+    int ret, alert = 0, ok;
+
+    if (!TEST_true(resize_mlx_hello(SSL_get_rbio(receiver), client_hello, bad_len)))
+        return 0;
+    SSL_set_msg_callback(receiver, capture_mlx_alert);
+    SSL_set_msg_callback_arg(receiver, &alert);
+    ERR_clear_error();
+    ret = client_hello ? SSL_accept(receiver) : SSL_connect(receiver);
+    ok = TEST_int_eq(SSL_get_error(receiver, ret), SSL_ERROR_SSL)
+        && TEST_int_eq(alert, SSL_AD_ILLEGAL_PARAMETER);
+    SSL_set_msg_callback(receiver, NULL);
+    SSL_set_msg_callback_arg(receiver, NULL);
+    ERR_clear_error();
+    return ok;
+}
+
+static int check_mlx_key_inspection(SSL *client)
+{
+    EVP_PKEY *a = NULL, *b = NULL;
+    int ok = TEST_true(SSL_get_tmp_key(client, &a))
+        && TEST_true(SSL_get_tmp_key(client, &b))
+        && TEST_ptr_ne(a, b) && TEST_int_eq(EVP_PKEY_eq(a, b), 1);
+
+    EVP_PKEY_free(a);
+    EVP_PKEY_free(b);
+    return ok;
+}
+
+static int test_mlx_shapes(int negative)
+{
+    enum { BURST = 40 };
+    SSL_CTX *sc = NULL, *cc = NULL;
+    SSL *clients[BURST] = { NULL }, *servers[BURST] = { NULL };
+    MLX_POOL_CONFIG cfg = MLX_POOL_CONFIG_DEFAULT;
+    size_t shape = 0;
+    unsigned int pairs = 0, singles = 0;
+    int ok = 0;
+
+    /* Leave room for 16 fresh keys so the 40-connection burst reaches the grid. */
+    cfg.max_memory_bytes = 8 * MLX_POOL_MIN_MEMORY_BYTES;
+    cfg.max_key_ttl_ms = 300;
+    if (!TEST_true(create_ssl_ctx_pair(NULL, TLS_server_method(), TLS_client_method(),
+            TLS1_3_VERSION, TLS1_3_VERSION, &sc, &cc, cert, privkey))
+        || !TEST_true(SSL_CTX_set1_groups_list(cc, "RSA3072MLKEM768"))
+        || !TEST_true(SSL_CTX_set1_groups_list(sc, "RSA3072MLKEM768"))
+        || !TEST_true(SSL_CTX_set_mlx_pool_config(cc, &cfg))
+        || !TEST_true(SSL_CTX_load_verify_locations(cc, trust_anchor, NULL)))
+        goto end;
+    SSL_CTX_set_verify(cc, SSL_VERIFY_PEER, NULL);
+    SSL_CTX_set_client_hello_cb(sc, capture_mlx_share, &shape);
+    for (int phase = 0; phase < 3; phase++) {
+        int connections = phase == 1 ? BURST : 1;
+
+        if (phase != 0)
+            OSSL_sleep(1000);
+        for (int i = 0; i < connections; i++) {
+            int ret;
+
+            if (!TEST_true(create_ssl_objects(sc, cc, &servers[i], &clients[i], NULL, NULL))
+                || !TEST_true(SSL_set1_dnsname(clients[i], "server.example")))
+                goto end;
+            ret = SSL_connect(clients[i]);
+            if (!TEST_int_eq(SSL_get_error(clients[i], ret), SSL_ERROR_WANT_READ)
+                || (phase == 0 && !check_mlx_key_inspection(clients[i])))
+                goto end;
+        }
+        for (int i = 0; i < connections; i++) {
+            enum SERVER_RESPONSE hello = INIT;
+            EVP_PKEY *completed = NULL;
+
+            if (negative && phase == 1) {
+                if (i == connections - 1) {
+                    SSL_CTX_set_client_hello_cb(sc, NULL, NULL);
+                    if (!check_mlx_bad_share(servers[i], 1, 1567))
+                        goto end;
+                    SSL_CTX_set_client_hello_cb(sc, capture_mlx_share, &shape);
+                } else {
+                    int ret = SSL_accept(servers[i]);
+
+                    if (!TEST_int_eq(SSL_get_error(servers[i], ret), SSL_ERROR_WANT_READ)
+                        || !check_mlx_bad_share(clients[i], 0, shape == 1568 ? 1856 : 1472))
+                        goto end;
+                    pairs += shape == 1952;
+                    singles += shape == 1568;
+                }
+                SSL_free(servers[i]);
+                SSL_free(clients[i]);
+                servers[i] = clients[i] = NULL;
+                continue;
+            }
+            SSL_set_msg_callback_arg(clients[i], &hello);
+            SSL_set_msg_callback(clients[i], server_response_check_cb);
+            shape = 0;
+            if (!TEST_true(create_ssl_connection(servers[i], clients[i], SSL_ERROR_NONE))
+                || !TEST_long_eq(SSL_get_verify_result(clients[i]), X509_V_OK)
+                || !TEST_int_eq(hello, SH)
+                || (phase != 1 && !TEST_size_t_eq(shape, 1568)))
+                goto end;
+            if (!TEST_false(SSL_get_tmp_key(clients[i], &completed))) {
+                EVP_PKEY_free(completed);
+                goto end;
+            }
+            pairs += shape == 1952;
+            SSL_free(servers[i]);
+            SSL_free(clients[i]);
+            servers[i] = clients[i] = NULL;
+        }
+    }
+    ok = TEST_uint_gt(pairs, 0) && (!negative || TEST_uint_gt(singles, 0));
+end:
+    for (int i = 0; i < BURST; i++) {
+        SSL_free(servers[i]);
+        SSL_free(clients[i]);
+    }
+    SSL_CTX_free(sc);
+    SSL_CTX_free(cc);
+    return ok;
+}
+#endif
+
 int setup_tests(void)
 {
     if (!TEST_ptr(cert = test_get_argument(0))
         || !TEST_ptr(privkey = test_get_argument(1)))
         return 0;
 
+#ifdef TEST_MLX_POOL_SHAPES
+    if (!TEST_ptr(trust_anchor = test_get_argument(2)))
+        return 0;
+    ADD_ALL_TESTS(test_mlx_shapes, 2);
+#endif
     ADD_ALL_TESTS(tls13groupselection_test, OSSL_NELEM(tls13groupselection_tests));
     return 1;
 }

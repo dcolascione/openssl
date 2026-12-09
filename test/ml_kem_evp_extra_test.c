@@ -7,6 +7,7 @@
  * https://www.openssl.org/source/license.html
  */
 
+#include "internal/deprecated.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,8 +22,18 @@
 #include <openssl/proverr.h>
 #include <openssl/rand.h>
 #include <crypto/ml_kem.h>
+#include "crypto/bn.h"
 #include "crypto/evp.h"
+#include "../crypto/rsa/rsa_local.h"
+#include "../providers/implementations/include/prov/mlx_kem.h"
+#include "../providers/implementations/keymgmt/mlx_prime.h"
+#include "../providers/implementations/keymgmt/mlx_epoch.h"
+#include "../providers/implementations/keymgmt/mlx_record.h"
 #include "testutil.h"
+#include "threadstest.h"
+#include "internal/mlx_diagnostics.h"
+#include "internal/constant_time.h"
+#include "crypto/sparse_array.h"
 
 static OSSL_LIB_CTX *testctx = NULL;
 
@@ -706,6 +717,1220 @@ end:
     return ret;
 }
 
+static int test_modexp4(void)
+{
+    MLX_LANE a[4], e[4], n[4], out[4], reference[4];
+    BN_CTX *ctx;
+    BIGNUM *base, *exp, *mod, *res;
+    int ok = 0;
+
+    if (!ossl_mlx_ifma_capable())
+        return TEST_skip("AVX-IFMA unavailable");
+    if (!TEST_ptr(ctx = BN_CTX_new()))
+        return 0;
+    BN_CTX_start(ctx);
+    base = BN_CTX_get(ctx);
+    exp = BN_CTX_get(ctx);
+    mod = BN_CTX_get(ctx);
+    res = BN_CTX_get(ctx);
+    if (!TEST_ptr(res))
+        goto end;
+    for (int trial = -9; trial < 1000; trial++) {
+        for (int k = 0; k < 4; k++) {
+            if (!BN_rand(mod, 1024, BN_RAND_TOP_ONE, BN_RAND_BOTTOM_ODD)
+                || !BN_rand(base, 1024, BN_RAND_TOP_ANY, BN_RAND_BOTTOM_ANY)
+                || !BN_rand(exp, 1024, BN_RAND_TOP_ANY, BN_RAND_BOTTOM_ANY))
+                goto end;
+            if (trial == -9) {
+                /*
+                 * For lane 0, base = modulus = 2^1024 - 1. Montgomery
+                 * multiplication returns a positive multiple of the modulus
+                 * below twice its value, so the redundant representation of
+                 * zero feeds all 1,020 squares with saturated input limbs.
+                 * Neighbouring odd moduli exercise nonzero residues.
+                 */
+                BN_zero(base);
+                if (!BN_set_bit(base, 1024) || !BN_sub_word(base, 1)
+                    || BN_copy(mod, base) == NULL || !BN_sub_word(mod, 2 * k)
+                    || BN_copy(exp, base) == NULL)
+                    goto end;
+            } else if (trial < 0) {
+                switch ((trial + 8 + k) % 8) {
+                case 0: BN_zero(base); break;
+                case 1: if (!BN_one(base)) goto end; break;
+                case 2: if (!BN_copy(base, mod) || !BN_sub_word(base, 1)) goto end; break;
+                case 3: BN_zero(exp); break;
+                case 4: if (!BN_one(exp)) goto end; break;
+                case 5: if (!BN_copy(exp, mod) || !BN_sub_word(exp, 1)) goto end; break;
+                case 6:
+                    BN_zero(exp);
+                    if (!BN_set_bit(exp, 1023) || !BN_set_bit(exp, 52))
+                        goto end;
+                    break;
+                case 7:
+                    BN_zero(exp);
+                    if (!BN_set_bit(exp, 1024) || !BN_sub_word(exp, 1))
+                        goto end;
+                }
+            }
+            if (!ossl_mlx_bn_to_lane(a[k], base) || !ossl_mlx_bn_to_lane(e[k], exp)
+                || !ossl_mlx_bn_to_lane(n[k], mod)
+                || !BN_mod_exp_mont_consttime(res, base, exp, mod, ctx, NULL)
+                || !ossl_mlx_bn_to_lane(reference[k], res))
+                goto end;
+        }
+        if (!TEST_true(ossl_mlx_ifma_modexp4_1024_ct(out, a, e, n))
+            || !TEST_mem_eq(out, sizeof(out), reference, sizeof(reference)))
+            goto end;
+    }
+    ok = 1;
+end:
+    BN_CTX_end(ctx);
+    BN_CTX_free(ctx);
+    return ok;
+}
+
+/* Three passing lanes must not hide a witness in any position. */
+static int test_mr4_witness(void)
+{
+    MLX_LANE base[4] = { { 1 }, { 1 }, { 1 }, { 1 } }, exp[4], mod[4];
+    BIGNUM *n = NULL, *d = NULL;
+    const int twos[4] = { 9, 7, 5, 3 };
+    int ok = 0;
+
+    if (!ossl_mlx_ifma_capable())
+        return TEST_skip("AVX-IFMA unavailable");
+    /* For odd s, n = 2^1024 - 2^s + 1 is divisible by 3 and v2(n-1) = s. */
+    if (!TEST_ptr(n = BN_new()) || !TEST_ptr(d = BN_new()))
+        goto end;
+    for (int k = 0; k < 4; k++) {
+        BN_zero(n);
+        if (!BN_set_bit(n, 1024) || !BN_sub_word(n, (1U << twos[k]) - 1)
+            || !BN_rshift(d, n, twos[k])
+            || !ossl_mlx_bn_to_lane(exp[k], d) || !ossl_mlx_bn_to_lane(mod[k], n))
+            goto end;
+    }
+    if (!TEST_int_eq(ossl_mlx_ifma_mr4(base, exp, mod, twos), 15))
+        goto end;
+    for (int k = 0; k < 4; k++) {
+        base[k][0] = 3;
+        if (!TEST_int_eq(ossl_mlx_ifma_mr4(base, exp, mod, twos), 15 ^ (1 << k)))
+            goto end;
+        base[k][0] = 1;
+    }
+    ok = 1;
+end:
+    BN_free(d);
+    BN_free(n);
+    return ok;
+}
+
+static int scalar_modexp(BIGNUM *out, const BIGNUM *base, const BIGNUM *exp,
+    const BIGNUM *mod, BN_CTX *ctx, BN_MONT_CTX *mont)
+{
+    return BN_mod_exp_mont(out, base, exp, mod, ctx, mont);
+}
+
+static int test_rsa_crt3(void)
+{
+    RSA *rsa = NULL;
+    BN_CTX *ctx = NULL;
+    BIGNUM *e = NULL;
+    const RSA_METHOD *original;
+    BIGNUM *saved_d, *input, *fast, *ref;
+    RSA_METHOD scalar;
+    RSA_PRIME_INFO *third;
+    int ok = 0;
+
+    if (!ossl_mlx_ifma_capable())
+        return TEST_skip("requires AVX-IFMA");
+    if (!TEST_ptr(rsa = RSA_new()) || !TEST_ptr(ctx = BN_CTX_new())
+        || !TEST_ptr(e = BN_new()) || !TEST_true(BN_set_word(e, MLX_RSA_E))
+        || !TEST_true(RSA_generate_multi_prime_key(rsa, 3072, 3, e, NULL)))
+        goto free_key;
+    original = rsa->meth;
+    saved_d = rsa->d;
+    scalar = *original;
+    third = sk_RSA_PRIME_INFO_value(rsa->prime_infos, 0);
+    if (!TEST_ptr(third))
+        goto free_key;
+
+    scalar.bn_mod_exp = scalar_modexp;
+    /* A failed CRT verification must not be repaired by the full exponent. */
+    rsa->d = (BIGNUM *)BN_value_one();
+    BN_CTX_start(ctx);
+    input = BN_CTX_get(ctx);
+    fast = BN_CTX_get(ctx);
+    ref = BN_CTX_get(ctx);
+    if (ref == NULL)
+        goto end;
+    for (int i = 0; i < 70; i++) {
+        if (i == 0)
+            BN_zero(input);
+        else if (i == 1) {
+            if (!BN_one(input)) goto end;
+        } else if (i == 2) {
+            if (!BN_copy(input, rsa->n) || !BN_sub_word(input, 1)) goto end;
+        } else if (i < 6) {
+            const BIGNUM *factor = i == 3 ? rsa->p : i == 4 ? rsa->q : third->r;
+            if (!BN_lshift1(input, factor)) goto end;
+        } else if (!BN_rand_range(input, rsa->n)) {
+            goto end;
+        }
+        if (!original->rsa_mod_exp(fast, input, rsa, ctx))
+            goto end;
+        rsa->meth = &scalar;
+        if (!scalar.rsa_mod_exp(ref, input, rsa, ctx) || !TEST_BN_eq(ref, fast))
+            goto end;
+        rsa->meth = original;
+    }
+    ok = 1;
+end:
+    rsa->meth = original;
+    rsa->d = saved_d;
+    BN_CTX_end(ctx);
+free_key:
+    BN_free(e);
+    BN_CTX_free(ctx);
+    RSA_free(rsa);
+    return ok;
+}
+
+/* Lane zero ends the lazy Euler loop at 2*n + (R mod n) at both widths. */
+static int test_rsa_euler_residue(int idx)
+{
+    const int bits = idx == 0 ? 1024 : 1536, limbs = (bits + 51) / 52;
+    const unsigned int gap = idx == 0 ? 105 : 4977;
+    const uint64_t mask = (UINT64_C(1) << 52) - 1;
+    uint64_t words[4][MLX_RADIX52_LIMBS] = { { 0 } };
+    uint64_t result[4][MLX_RADIX52_LIMBS];
+    unsigned char passed[4];
+    BN_CTX *ctx;
+    BIGNUM *n, *exponent, *ref, *actual;
+    int ok = 0;
+
+    if (!ossl_mlx_ifma_capable())
+        return TEST_skip("AVX-IFMA unavailable");
+    if (!TEST_ptr(ctx = BN_CTX_new()))
+        return 0;
+    BN_CTX_start(ctx);
+    n = BN_CTX_get(ctx);
+    exponent = BN_CTX_get(ctx);
+    ref = BN_CTX_get(ctx);
+    actual = BN_CTX_get(ctx);
+    if (!TEST_ptr(actual))
+        goto end;
+    for (int lane = 0; lane < 4; lane++) {
+        for (int j = 0; j < limbs; j++)
+            words[lane][j] = mask;
+        words[lane][0] -= gap + 2 * lane - 1;
+        words[lane][limbs - 1] = (UINT64_C(1) << (bits % 52)) - 1;
+    }
+    ossl_mlx_euler2_x4(words, passed, result, bits);
+    for (int lane = 0; lane < 4; lane++) {
+        unsigned int delta = gap + 2 * lane;
+        int negative = (delta & 7) == 3 || (delta & 7) == 5;
+
+        BN_zero(n);
+        if (!TEST_true(BN_set_bit(n, bits)) || !TEST_true(BN_sub_word(n, delta))
+            || !TEST_true(BN_rshift1(exponent, n))
+            || !TEST_true(BN_mod_exp_mont_word(ref, 2, exponent, n, ctx, NULL))
+            || !TEST_ptr(BN_copy(actual, n)) || !TEST_true(BN_sub_word(actual, 1))
+            || !TEST_int_eq(passed[lane], negative ? BN_cmp(ref, actual) == 0 : BN_is_one(ref))
+            || !TEST_true(BN_lshift(ref, ref, 52 * limbs))
+            || !TEST_true(BN_nnmod(ref, ref, n, ctx)))
+            goto end;
+        BN_zero(actual);
+        for (int j = 0; j < limbs; j++) {
+            if (!TEST_true(result[lane][j] <= mask))
+                goto end;
+            for (int k = 0; k < 52; k++)
+                if (((result[lane][j] >> k) & 1) != 0
+                    && !TEST_true(BN_set_bit(actual, 52 * j + k)))
+                    goto end;
+        }
+        if (!TEST_BN_eq(actual, ref))
+            goto end;
+    }
+    ok = 1;
+end:
+    BN_CTX_end(ctx);
+    BN_CTX_free(ctx);
+    return ok;
+}
+
+static int check_rsa_mlkem_factors(const EVP_PKEY *key,
+    const BIGNUM *modulus, BN_CTX *ctx)
+{
+    static const char *const names[] = {
+        OSSL_PKEY_PARAM_RSA_FACTOR1, OSSL_PKEY_PARAM_RSA_FACTOR2
+    };
+    const MLX_KEY *hybrid = key->keydata;
+    EVP_PKEY_CTX *check = EVP_PKEY_CTX_new_from_pkey(hybrid->libctx,
+        hybrid->xkey, hybrid->propq);
+    BIGNUM *factors[2] = { NULL }, *product = BN_new(), *delta = BN_new();
+    BIGNUM *limit = BN_new();
+    int ret = 0;
+
+    if (!TEST_ptr(product) || !TEST_ptr(delta) || !TEST_ptr(limit)
+        || !TEST_true(BN_one(product))
+        || !TEST_true(BN_set_bit(limit, 1536 - 100)))
+        goto end;
+    for (int i = 0; i < 2; i++) {
+        if (!TEST_true(EVP_PKEY_get_bn_param(hybrid->xkey, names[i], &factors[i]))
+            || !TEST_int_eq(BN_num_bits(factors[i]), 1536)
+            || !TEST_true(BN_mul(product, product, factors[i], ctx)))
+            goto end;
+        for (int j = 0; j < i; j++) {
+            if (!TEST_true(BN_sub(delta, factors[i], factors[j]))
+                || !TEST_int_gt(BN_ucmp(delta, limit), 0))
+                goto end;
+        }
+    }
+    ret = TEST_BN_eq(product, modulus) && TEST_ptr(check)
+        && TEST_int_eq(EVP_PKEY_check(check), 1);
+end:
+    EVP_PKEY_CTX_free(check);
+    for (int i = 0; i < 2; i++)
+        BN_clear_free(factors[i]);
+    BN_clear_free(delta);
+    BN_free(limit);
+    BN_clear_free(product);
+    return ret;
+}
+
+static int wrong_rsa_plaintext(int flen, const unsigned char *from,
+    unsigned char *to, RSA *rsa, int padding)
+{
+    memset(to, 0, MLX_RSA_BYTES);
+    to[MLX_RSA_BYTES - 1] = 3;
+    return MLX_RSA_BYTES;
+}
+
+static int dummy_decrypt_calls;
+
+static int decrypt_expected_dummy(int flen, const unsigned char *from,
+    unsigned char *to, RSA *rsa, int padding)
+{
+    static const unsigned char dummy[MLX_RSA_BYTES] = { 0x40 };
+
+    if (!TEST_int_eq(padding, RSA_NO_PADDING)
+        || !TEST_mem_eq(from, flen, dummy, sizeof(dummy)))
+        return -1;
+    dummy_decrypt_calls++;
+    return RSA_PKCS1_OpenSSL()->rsa_priv_dec(flen, from, to, rsa, padding);
+}
+
+static int check_rsa_rejection(EVP_PKEY *key, EVP_PKEY *dup, EVP_PKEY_CTX *dec,
+    unsigned char *ct, size_t ctlen, const unsigned char ml_secret[32])
+{
+    const MLX_KEY *pair = key->keydata;
+    RSA *rsa = pair->xkey->keydata;
+    const RSA_METHOD *saved = rsa->meth;
+    RSA_METHOD probe = *saved;
+    EVP_PKEY *fresh = NULL;
+    const MLX_KEY *fresh_pair;
+    const RSA *fresh_rsa, *dup_rsa;
+    EVP_PKEY_CTX *dupctx = NULL;
+    EVP_MD *shake = EVP_MD_fetch(pair->libctx, "SHAKE256", NULL);
+    EVP_MD_CTX *md = EVP_MD_CTX_new();
+    uint8_t input[32 + MLX_RSA_BYTES], expected[7][32], actual[64];
+    size_t slen = sizeof(actual);
+    unsigned char *rsa_ct = ct + 1088;
+    int ok = 0;
+
+    if (!TEST_ptr(shake) || !TEST_ptr(md)
+        || !TEST_ptr(dupctx = EVP_PKEY_CTX_new_from_pkey(pair->libctx, dup, NULL))
+        || !TEST_int_gt(EVP_PKEY_decapsulate_init(dupctx, NULL), 0))
+        goto end;
+    dup_rsa = ((const MLX_KEY *)dup->keydata)->xkey->keydata;
+    if (!TEST_ptr_null(dup_rsa->shared_blinding)
+        || !TEST_ptr_ne(dup_rsa->blindings_sa, rsa->blindings_sa)
+        || !TEST_size_t_eq(ossl_sa_num(dup_rsa->blindings_sa), 0)
+        || !TEST_mem_eq(dup_rsa->s_reject, sizeof(dup_rsa->s_reject),
+            rsa->s_reject, sizeof(rsa->s_reject)))
+        goto end;
+    if (!TEST_ptr(fresh = EVP_PKEY_Q_keygen(pair->libctx, pair->propq, "RSA3072MLKEM768")))
+        goto end;
+    fresh_pair = fresh->keydata;
+    fresh_rsa = fresh_pair->xkey->keydata;
+    if (!TEST_mem_ne(rsa->s_reject, sizeof(rsa->s_reject),
+            fresh_rsa->s_reject, sizeof(fresh_rsa->s_reject)))
+        goto end;
+    memcpy(input, rsa->s_reject, sizeof(rsa->s_reject));
+#ifdef NDEBUG
+    const size_t first_case = 1;
+#else
+    const size_t first_case = 0;
+#endif
+    for (size_t i = first_case; i < OSSL_NELEM(expected); i++) {
+        dummy_decrypt_calls = 0;
+        probe.rsa_priv_dec = i == 0 ? wrong_rsa_plaintext : decrypt_expected_dummy;
+        rsa->meth = &probe;
+        switch (i) {
+        case 0:
+            /* A plausible in-range plaintext fails the final cube check. */
+            break;
+        case 1:
+            memset(rsa_ct, 0, MLX_RSA_BYTES);
+            break;
+        case 2:
+            if (!TEST_int_eq(BN_bn2binpad(rsa->p, rsa_ct, MLX_RSA_BYTES), MLX_RSA_BYTES))
+                goto end;
+            break;
+        case 3:
+            if (!TEST_int_eq(BN_bn2binpad(rsa->n, rsa_ct, MLX_RSA_BYTES), MLX_RSA_BYTES))
+                goto end;
+            break;
+        case 4:
+            memset(rsa_ct, 0xff, MLX_RSA_BYTES);
+            break;
+        case 5:
+            memset(rsa_ct, 0, MLX_RSA_BYTES);
+            rsa_ct[MLX_RSA_BYTES - 1] = 1;
+            break;
+        case 6:
+            if (!TEST_int_eq(BN_bn2binpad(rsa->n, rsa_ct, MLX_RSA_BYTES), MLX_RSA_BYTES))
+                goto end;
+            rsa_ct[MLX_RSA_BYTES - 1]--;
+            break;
+        }
+        memcpy(input + sizeof(rsa->s_reject), rsa_ct, MLX_RSA_BYTES);
+        ERR_clear_error();
+        if (!TEST_true(EVP_DigestInit_ex(md, shake, NULL))
+            || !TEST_true(EVP_DigestUpdate(md, input, sizeof(input)))
+            || !TEST_true(EVP_DigestFinalXOF(md, expected[i], sizeof(expected[i])))
+            || !TEST_int_gt(EVP_PKEY_decapsulate(dec, actual, &slen, ct, ctlen), 0)
+            || !TEST_int_eq(dummy_decrypt_calls, i == 0 ? 0 : 1)
+            || !TEST_ulong_eq(ERR_peek_error(), 0)
+            || !TEST_size_t_eq(slen, sizeof(actual))
+            || !TEST_mem_eq(expected[i], sizeof(expected[i]), actual, 32)
+            || !TEST_mem_eq(ml_secret, 32, actual + 32, 32))
+            goto end;
+        for (size_t j = first_case; j < i; j++)
+            if (!TEST_mem_ne(expected[j], sizeof(expected[j]), actual, 32))
+                goto end;
+        rsa->meth = saved;
+        if (i != 0
+            && (!TEST_int_gt(EVP_PKEY_decapsulate(dupctx, actual, &slen, ct, ctlen), 0)
+                || !TEST_mem_eq(expected[i], sizeof(expected[i]), actual, 32)))
+            goto end;
+    }
+    ok = 1;
+end:
+    rsa->meth = saved;
+    EVP_MD_CTX_free(md);
+    EVP_MD_free(shake);
+    EVP_PKEY_CTX_free(dupctx);
+    EVP_PKEY_free(fresh);
+    OPENSSL_cleanse(input, sizeof(input));
+    OPENSSL_cleanse(expected, sizeof(expected));
+    OPENSSL_cleanse(actual, sizeof(actual));
+    return ok;
+}
+
+/* Build the server share with independent RSA and ML-KEM operations. */
+static int test_rsa_mlkem_wire_format(void)
+{
+    /* KDF3-SHA256 for z = 2, encoded as a 384-byte big-endian integer. */
+    static const unsigned char rsa_secret[32] = {
+        0xf6, 0xdc, 0x45, 0xfb, 0x27, 0xe5, 0x23, 0x14,
+        0x5a, 0x06, 0x7f, 0x96, 0xe7, 0xbc, 0x4f, 0xb6,
+        0x2d, 0xa7, 0xb9, 0x58, 0xb8, 0x22, 0x2d, 0xdb,
+        0xb4, 0x02, 0xd9, 0xae, 0x44, 0x8e, 0x97, 0xc6
+    };
+    unsigned char ct[384 + 1088], secret[64], ml_secret[32], *pub = NULL;
+    unsigned char *rsa_ct = ct + 1088;
+    size_t ctlen = sizeof(ct) - 384, slen = sizeof(secret), mlen = sizeof(ml_secret);
+    EVP_PKEY *key = NULL, *mlkey = NULL, *dup = NULL;
+    EVP_PKEY_CTX *enc = NULL, *dec = NULL;
+    BN_CTX *bnctx = NULL;
+    BIGNUM *n = NULL, *e = NULL, *c = NULL;
+    int ret = 0;
+
+    OSSL_LIB_CTX *clientctx = NULL;
+    OSSL_PROVIDER *clientprov = NULL;
+    char method[] = "stock";
+    OSSL_PARAM params[] = {
+        OSSL_PARAM_utf8_string("rsa-kem-keygen", method, sizeof(method)),
+        OSSL_PARAM_END
+    };
+
+    if (!TEST_ptr(clientctx = OSSL_LIB_CTX_new())
+        || !TEST_ptr(clientprov = OSSL_PROVIDER_load_ex(clientctx, "default",
+                         params))
+        || !TEST_ptr(key = EVP_PKEY_Q_keygen(clientctx, NULL, "RSA3072MLKEM768"))
+        || !TEST_size_t_eq(EVP_PKEY_get1_encoded_public_key(key, &pub), 384 + 1184)
+        || !TEST_ptr(n = BN_bin2bn(pub + 1184, 384, NULL))
+        || !TEST_int_eq(BN_num_bits(n), 3072)
+        || !TEST_ptr(e = BN_new())
+        || !TEST_true(BN_set_word(e, 3))
+        || !TEST_ptr(c = BN_new())
+        || !TEST_ptr(bnctx = BN_CTX_new_ex(testctx))
+        || !check_rsa_mlkem_factors(key, n, bnctx)
+        || !TEST_true(BN_mod_exp_mont_word(c, 2, e, n, bnctx, NULL))
+        || !TEST_int_eq(BN_bn2binpad(c, rsa_ct, 384), 384)
+        || !TEST_ptr(mlkey = EVP_PKEY_new_raw_public_key_ex(testctx, "ML-KEM-768",
+                         NULL, pub, 1184))
+        || !TEST_ptr(enc = EVP_PKEY_CTX_new_from_pkey(testctx, mlkey, NULL))
+        || !TEST_int_gt(EVP_PKEY_encapsulate_init(enc, NULL), 0)
+        || !TEST_int_gt(EVP_PKEY_encapsulate(enc, ct, &ctlen, ml_secret, &mlen), 0)
+        || !TEST_ptr(dec = EVP_PKEY_CTX_new_from_pkey(testctx, key, NULL))
+        || !TEST_int_gt(EVP_PKEY_decapsulate_init(dec, NULL), 0)
+        || !TEST_int_gt(EVP_PKEY_decapsulate(dec, secret, &slen, ct, sizeof(ct)), 0)
+        || !TEST_size_t_eq(slen, sizeof(secret))
+        || !TEST_mem_eq(secret, 32, rsa_secret, sizeof(rsa_secret))
+        || !TEST_mem_eq(secret + 32, 32, ml_secret, mlen)
+        || !TEST_int_le(EVP_PKEY_decapsulate(dec, secret, &slen, ct, sizeof(ct) - 1), 0))
+        goto end;
+
+    if (!TEST_ptr(dup = EVP_PKEY_dup(key))
+        || !check_rsa_rejection(key, dup, dec, ct, sizeof(ct), ml_secret))
+        goto end;
+
+    /* Exercise the copy after the source's blinding cache has been freed. */
+    EVP_PKEY_CTX_free(dec);
+    EVP_PKEY_free(key);
+    key = NULL;
+    dec = EVP_PKEY_CTX_new_from_pkey(clientctx, dup, NULL);
+    slen = sizeof(secret);
+    ret = TEST_ptr(dec)
+        && TEST_int_eq(BN_bn2binpad(c, rsa_ct, MLX_RSA_BYTES), MLX_RSA_BYTES)
+        && TEST_int_gt(EVP_PKEY_decapsulate_init(dec, NULL), 0)
+        && TEST_int_gt(EVP_PKEY_decapsulate(dec, secret, &slen, ct, sizeof(ct)), 0)
+        && TEST_size_t_eq(slen, sizeof(secret))
+        && TEST_mem_eq(secret, 32, rsa_secret, sizeof(rsa_secret))
+        && TEST_mem_eq(secret + 32, 32, ml_secret, mlen);
+end:
+    ERR_clear_error();
+    BN_CTX_free(bnctx);
+    BN_free(c);
+    BN_free(e);
+    BN_free(n);
+    EVP_PKEY_CTX_free(enc);
+    EVP_PKEY_CTX_free(dec);
+    EVP_PKEY_free(mlkey);
+    EVP_PKEY_free(dup);
+    EVP_PKEY_free(key);
+    OPENSSL_free(pub);
+    OSSL_PROVIDER_unload(clientprov);
+    OSSL_LIB_CTX_free(clientctx);
+    return ret;
+}
+
+/* Independent sender for both chosen plaintexts and uniform random units mod p. */
+static int takagi_vector(const MLX_KEY *key, const BIGNUM *chosen, BN_CTX *ctx,
+    unsigned char wire[MLX_RSA_BYTES], unsigned char secret[32])
+{
+    MLX_TAKAGI_VIEW math;
+    unsigned char block[4 + MLX_RSA_BYTES] = { 0, 0, 0, 1 };
+    BIGNUM *z, *limit, *c;
+    int ok = 0;
+
+    mlx_record_view(&math, key->takagi);
+    BN_CTX_start(ctx);
+    z = BN_CTX_get(ctx);
+    limit = BN_CTX_get(ctx);
+    c = BN_CTX_get(ctx);
+    if (c == NULL || BN_copy(limit, &math.n.N) == NULL || !BN_sub_word(limit, 3))
+        goto end;
+    if (chosen != NULL) {
+        if (BN_copy(z, chosen) == NULL)
+            goto end;
+    } else {
+        do {
+            if (!BN_priv_rand_range_ex(z, limit, 128, ctx) || !BN_add_word(z, 2)
+                || !BN_nnmod(c, z, &math.p.N, ctx))
+                goto end;
+        } while (BN_is_zero(c));
+    }
+    ok = BN_bn2binpad(z, block + 4, MLX_RSA_BYTES) == MLX_RSA_BYTES
+        && EVP_Q_digest(key->libctx, "SHA256", NULL, block, sizeof(block), secret, NULL)
+        && BN_mod_sqr(c, z, &math.n.N, ctx) && BN_mod_mul(c, c, z, &math.n.N, ctx)
+        && BN_bn2binpad(c, wire, MLX_RSA_BYTES) == MLX_RSA_BYTES;
+end:
+    BN_CTX_end(ctx);
+    OPENSSL_cleanse(block, sizeof(block));
+    return ok;
+}
+
+static int takagi_reject_digest(const MLX_KEY *key, const unsigned char *wire,
+    unsigned char out[32])
+{
+    unsigned char input[32 + MLX_RSA_BYTES];
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    EVP_MD *md = EVP_MD_fetch(key->libctx, "SHAKE256", NULL);
+    int ok;
+
+    memcpy(input, key->takagi->s_reject, 32);
+    memcpy(input + 32, wire, MLX_RSA_BYTES);
+    ok = ctx != NULL && md != NULL && EVP_DigestInit_ex(ctx, md, NULL)
+        && EVP_DigestUpdate(ctx, input, sizeof(input)) && EVP_DigestFinalXOF(ctx, out, 32);
+    EVP_MD_free(md);
+    EVP_MD_CTX_free(ctx);
+    OPENSSL_cleanse(input, sizeof(input));
+    return ok;
+}
+
+static int test_rsa_scaled_cube(void)
+{
+    unsigned char mod[2][MLX_RSA_BYTES], x[2][MLX_RSA_BYTES], z[2][MLX_RSA_BYTES];
+    unsigned char expected_z[2][MLX_RSA_BYTES], ct[2 * MLX_RSA_BYTES], expected_ct[sizeof(ct)];
+    BN_CTX *ctx = NULL;
+    BIGNUM *n, *base, *scaled, *cube, *scale, *three;
+    int ok = 0;
+
+    if (!ossl_mlx_ifma_capable())
+        return TEST_skip("AVX-IFMA unavailable");
+    if (!TEST_ptr(ctx = BN_CTX_new_ex(testctx)))
+        return 0;
+    BN_CTX_start(ctx);
+    n = BN_CTX_get(ctx);
+    base = BN_CTX_get(ctx);
+    scaled = BN_CTX_get(ctx);
+    cube = BN_CTX_get(ctx);
+    scale = BN_CTX_get(ctx);
+    three = BN_CTX_get(ctx);
+    if (!TEST_ptr(three) || !TEST_true(BN_set_bit(scale, 2080))
+        || !TEST_true(BN_set_word(three, 3)))
+        goto end;
+    for (int trial = 0; trial < 256; trial++) {
+        for (int i = 0; i < 2; i++) {
+            if (!TEST_true(RAND_bytes_ex(testctx, mod[i], sizeof(mod[i]), 128)))
+                goto end;
+            if (trial < 8)
+                memset(mod[i], i == 0 ? 0xff : 0, sizeof(mod[i]));
+            mod[i][0] |= 0x80;
+            mod[i][MLX_RSA_BYTES - 1] |= 1;
+            if (!TEST_ptr(BN_bin2bn(mod[i], MLX_RSA_BYTES, n)))
+                goto end;
+            if (trial < 8) {
+                unsigned int edge = (trial + i) % 8;
+
+                if (!TEST_true(BN_set_word(base, edge % 4)))
+                    goto end;
+                if (edge >= 4 && (!TEST_true(BN_add_word(base, 1))
+                        || !TEST_true(BN_sub(base, n, base))))
+                    goto end;
+            } else if (!TEST_true(BN_priv_rand_range_ex(base, n, 128, ctx))) {
+                goto end;
+            }
+            if (!TEST_true(BN_mod_mul(scaled, base, scale, n, ctx))
+                || !TEST_true(BN_mod_exp(cube, base, three, n, ctx))
+                || !TEST_int_eq(BN_bn2binpad(scaled, x[i], MLX_RSA_BYTES), MLX_RSA_BYTES)
+                || !TEST_int_eq(BN_bn2binpad(base, expected_z[i], MLX_RSA_BYTES), MLX_RSA_BYTES)
+                || !TEST_int_eq(BN_bn2binpad(cube, expected_ct + i * MLX_RSA_BYTES,
+                        MLX_RSA_BYTES), MLX_RSA_BYTES))
+                goto end;
+        }
+        for (unsigned int count = 1; count <= 2; count++) {
+            size_t len = count * MLX_RSA_BYTES;
+            static const unsigned char zero[MLX_RSA_BYTES] = { 0 };
+
+            memset(z, 0, sizeof(z));
+            memset(ct, 0, sizeof(ct));
+            if (!TEST_true(ossl_mlx_scaled_cube(count, mod, x, z, ct))
+                || !TEST_mem_eq(z, len, expected_z, len)
+                || !TEST_mem_eq(ct, len, expected_ct, len)
+                || (count == 1
+                    && (!TEST_mem_eq(z[1], sizeof(z[1]), zero, sizeof(zero))
+                        || !TEST_mem_eq(ct + len, sizeof(zero), zero, sizeof(zero)))))
+                goto end;
+        }
+    }
+    ok = 1;
+end:
+    BN_CTX_end(ctx);
+    BN_CTX_free(ctx);
+    return ok;
+}
+
+static int test_rsa_mlkem_wire_modulus(void)
+{
+    MLX_KEY hybrid = { 0 };
+    unsigned char wire[MLX_RSA_BYTES];
+    EVP_PKEY *pub;
+    EVP_PKEY_CTX *check;
+    int ok;
+
+    hybrid.libctx = testctx;
+    /* 2^3072 - 1 has the required wire shape and is divisible by three. */
+    memset(wire, 0xff, sizeof(wire));
+    pub = ossl_mlx_rsa_decode_public(&hybrid, wire);
+    check = pub != NULL ? EVP_PKEY_CTX_new_from_pkey(testctx, pub, NULL) : NULL;
+    ok = TEST_ptr(pub) && TEST_ptr(check) && TEST_int_eq(EVP_PKEY_public_check(check), 0);
+    EVP_PKEY_CTX_free(check);
+    ERR_clear_error();
+    EVP_PKEY_free(pub);
+
+    wire[0] = 0x7f;
+    pub = ossl_mlx_rsa_decode_public(&hybrid, wire);
+    ok &= TEST_ptr_null(pub);
+    EVP_PKEY_free(pub);
+
+    wire[0] = 0xff;
+    wire[sizeof(wire) - 1] &= ~1u;
+    pub = ossl_mlx_rsa_decode_public(&hybrid, wire);
+    ok &= TEST_ptr_null(pub);
+    EVP_PKEY_free(pub);
+    ERR_clear_error();
+    return ok;
+}
+
+static int test_rsa_mlkem_two_moduli(void)
+{
+    const char *name = "RSA3072MLKEM768";
+    EVP_PKEY *key = NULL, *one = NULL, *server = NULL, *copy = NULL;
+    EVP_PKEY_CTX *params = NULL, *enc = NULL, *dec = NULL, *dec_one = NULL;
+    unsigned char *pub = NULL, ct[1856], bad[sizeof(ct)], zero[MLX_RSA_BYTES] = { 0 };
+    unsigned char secrets[97], result[97], expected[97], fallback[2][32];
+    size_t slen = 0, clen = 0;
+    MLX_KEY *left, *right;
+    int ok = 0;
+
+    if (!TEST_ptr(key = EVP_PKEY_Q_keygen(testctx, NULL, name))
+        || !TEST_ptr(one = EVP_PKEY_Q_keygen(testctx, NULL, name)))
+        goto end;
+    /* Fix the shape independently of the producer timing used in TLS tests. */
+    left = key->keydata;
+    right = one->keydata;
+    if (!TEST_ptr(left->xkey_right = EVP_PKEY_dup(right->xkey))
+        || !TEST_ptr(left->takagi_right = mlx_takagi_key_dup(right->takagi)))
+        goto end;
+    left->n_mod = 2;
+    if (!TEST_ptr(copy = EVP_PKEY_dup(key))
+        || !TEST_int_eq(EVP_PKEY_eq(key, copy), 1)
+        || !TEST_size_t_eq(EVP_PKEY_get1_encoded_public_key(key, &pub), 1952)
+        || !TEST_int_eq(EVP_PKEY_get_size(one), sizeof(ct))
+        || !TEST_ptr(params = EVP_PKEY_CTX_new_from_name(testctx, name, NULL))
+        || !TEST_int_gt(EVP_PKEY_paramgen_init(params), 0)
+        || !TEST_int_gt(EVP_PKEY_generate(params, &server), 0)
+        || !TEST_false(EVP_PKEY_set1_encoded_public_key(server, pub, 1951))
+        || !TEST_false(EVP_PKEY_set1_encoded_public_key(server, pub, 1569)))
+        goto end;
+    memcpy(bad, pub + 1568, MLX_RSA_BYTES);
+    memcpy(pub + 1568, pub + 1184, MLX_RSA_BYTES);
+    if (!TEST_false(EVP_PKEY_set1_encoded_public_key(server, pub, 1952)))
+        goto end;
+    memcpy(pub + 1568, bad, MLX_RSA_BYTES);
+    if (!TEST_true(EVP_PKEY_set1_encoded_public_key(server, pub, 1952))
+        || !TEST_ptr(enc = EVP_PKEY_CTX_new_from_pkey(testctx, server, NULL))
+        || !TEST_int_gt(EVP_PKEY_encapsulate_init(enc, NULL), 0)
+        || !TEST_int_gt(EVP_PKEY_encapsulate(enc, NULL, &clen, NULL, &slen), 0)
+        || !TEST_size_t_eq(clen, sizeof(ct)) || !TEST_size_t_eq(slen, sizeof(secrets))
+        || !TEST_int_gt(EVP_PKEY_encapsulate(enc, ct, &clen, secrets, &slen), 0)
+        || !TEST_int_eq(secrets[0], 2)
+        || !TEST_mem_ne(secrets + 1, 32, secrets + 33, 32)
+        || !TEST_ptr(dec = EVP_PKEY_CTX_new_from_pkey(testctx, copy, NULL))
+        || !TEST_ptr(dec_one = EVP_PKEY_CTX_new_from_pkey(testctx, one, NULL))
+        || !TEST_int_gt(EVP_PKEY_decapsulate_init(dec, NULL), 0)
+        || !TEST_int_gt(EVP_PKEY_decapsulate_init(dec_one, NULL), 0)
+        || !TEST_int_le(EVP_PKEY_decapsulate(dec_one, NULL, &slen, ct, sizeof(ct)), 0)
+        || !TEST_int_le(EVP_PKEY_decapsulate(dec, NULL, &slen, ct, 1472), 0)
+        || !TEST_int_le(EVP_PKEY_decapsulate(dec, result, &slen, ct, 1855), 0)
+        || !TEST_true(takagi_reject_digest(left, zero, fallback[0]))
+        || !TEST_true(takagi_reject_digest(right, zero, fallback[1])))
+        goto end;
+    ERR_clear_error();
+
+    for (unsigned int mask = 0; mask < 4; mask++) {
+        memcpy(bad, ct, sizeof(ct));
+        memcpy(expected, secrets, sizeof(expected));
+        for (unsigned int i = 0; i < 2; i++) {
+            if ((mask & (1u << i)) != 0) {
+                memset(bad + 1088 + i * MLX_RSA_BYTES, 0, MLX_RSA_BYTES);
+                memcpy(expected + 1 + 32 * i, fallback[i], 32);
+            }
+        }
+        for (int repeat = 0; repeat < 2; repeat++) {
+            slen = sizeof(result);
+            if (!TEST_int_gt(EVP_PKEY_decapsulate(dec, result, &slen, bad, sizeof(bad)), 0)
+                || !TEST_mem_eq(result, slen, expected, sizeof(expected))
+                || !TEST_ulong_eq(ERR_peek_error(), 0))
+                goto end;
+        }
+    }
+    ok = 1;
+end:
+    EVP_PKEY_CTX_free(params);
+    EVP_PKEY_CTX_free(enc);
+    EVP_PKEY_CTX_free(dec);
+    EVP_PKEY_CTX_free(dec_one);
+    EVP_PKEY_free(server);
+    EVP_PKEY_free(copy);
+    EVP_PKEY_free(one);
+    EVP_PKEY_free(key);
+    OPENSSL_free(pub);
+    return ok;
+}
+
+#ifdef OSSL_MLX_DIAGNOSTICS
+static int test_takagi_short_blinding(void)
+{
+    BN_CTX *ctx = BN_CTX_new();
+    BN_MONT_CTX *mont = BN_MONT_CTX_new();
+    MLX_TAKAGI_KEY key = { 0 };
+    BIGNUM *n, *a, *ai, *c, *snapshot, *value;
+    unsigned char padded[MLX_RSA_BYTES] = { 0 };
+    int ok = 0;
+
+    if (ctx == NULL || mont == NULL)
+        goto end;
+    BN_CTX_start(ctx);
+    n = BN_CTX_get(ctx);
+    a = BN_CTX_get(ctx);
+    ai = BN_CTX_get(ctx);
+    c = BN_CTX_get(ctx);
+    snapshot = BN_CTX_get(ctx);
+    value = BN_CTX_get(ctx);
+    /* R mod n = 2^2944 + 1. The Montgomery encoding of 2 has
+     * exactly 47 64-bit limbs, even though n occupies 48. */
+    if (value == NULL || !BN_set_bit(n, 3072) || !BN_set_bit(value, 2944)
+        || !BN_sub(n, n, value) || !BN_sub_word(n, 1) || !BN_MONT_CTX_set(mont, n, ctx)
+        || !BN_set_word(value, 2) || !BN_to_montgomery(a, value, mont, ctx)
+        || !TEST_int_eq(bn_get_top(a), (2946 + BN_BITS2 - 1) / BN_BITS2)
+        || !BN_mod_inverse(ai, value, n, ctx) || !BN_to_montgomery(ai, ai, mont, ctx)
+        || !bn_set_top_fixed(a, bn_get_top(n)) || !bn_set_top_fixed(ai, bn_get_top(n)))
+        goto done;
+    if (!bn_copy_words(key.blind_a, a, 3 * MLX_FACTOR_WORDS)
+        || !bn_copy_words(key.blind_ai, ai, 3 * MLX_FACTOR_WORDS))
+        goto done;
+    padded[sizeof(padded) - 1] = 2;
+    for (int i = 0; i < 2; i++) {
+        if (!ossl_bn_import_fixed(c, padded, sizeof(padded))
+            || !TEST_true(mlx_takagi_blind(&key, mont, c, snapshot, ctx, 0))
+            || !TEST_int_eq(bn_get_top(c), 3072 / BN_BITS2)
+            || !TEST_true(ossl_bn_is_word_fixed_top(c, i == 0 ? 4 : 8))
+            || !bn_mul_mont_fixed_top(c, c, snapshot, mont, ctx)
+            || !TEST_int_eq(bn_get_top(c), 3072 / BN_BITS2)
+            || !TEST_true(ossl_bn_is_word_fixed_top(c, 2)))
+            goto done;
+    }
+    ok = 1;
+done:
+    BN_CTX_end(ctx);
+end:
+    OPENSSL_cleanse(&key, sizeof(key));
+    BN_MONT_CTX_free(mont);
+    BN_CTX_free(ctx);
+    return ok;
+}
+#endif
+
+#if defined(OPENSSL_CONSTANT_TIME_VALIDATION) && defined(OSSL_MLX_DIAGNOSTICS)
+static void classify_takagi_key(MLX_TAKAGI_KEY *k, int secret)
+{
+#define CLASSIFY(field) do {                                      \
+    if (secret)                                                   \
+        MLX_CT_SECRET(k->field, sizeof(k->field));                \
+    else                                                          \
+        MLX_CT_PUBLIC(k->field, sizeof(k->field));                \
+} while (0)
+
+    CLASSIFY(params.p);
+    CLASSIFY(params.q);
+    CLASSIFY(params.p2);
+    CLASSIFY(params.dp);
+    CLASSIFY(params.dq);
+    CLASSIFY(params.inv_e);
+    CLASSIFY(params.inv_p2);
+    CLASSIFY(params.rr_p);
+    CLASSIFY(params.rr_q);
+    CLASSIFY(params.rr_p2);
+    CLASSIFY(params.n0[1]);
+    CLASSIFY(params.n0[2]);
+    CLASSIFY(params.n0[3]);
+    CLASSIFY(blind_a);
+    CLASSIFY(blind_ai);
+    CLASSIFY(s_reject);
+#undef CLASSIFY
+}
+
+static int test_rsa_scalar_encap_taint(void)
+{
+    EVP_PKEY *pkey = EVP_PKEY_Q_keygen(testctx, NULL, "RSA3072MLKEM768");
+    unsigned char ct[MLX_RSA_BYTES], sent[32], received[32];
+    int ok;
+
+    if (!TEST_ptr(pkey))
+        return 0;
+    ossl_mlx_diag.taint_plaintext = 1;
+    ok = ossl_mlx_rsa_kem(pkey->keydata, NULL, sent, ct, NULL);
+    ossl_mlx_diag.taint_plaintext = 0;
+    MLX_CT_PUBLIC(ct, sizeof(ct));
+    MLX_CT_PUBLIC(sent, sizeof(sent));
+    ok = TEST_true(ok)
+        && TEST_true(mlx_takagi_decap_evp(pkey->keydata, ct, sizeof(ct), received))
+        && TEST_mem_eq(sent, sizeof(sent), received, sizeof(received));
+    EVP_PKEY_free(pkey);
+    return ok;
+}
+
+static int test_takagi_taint(void)
+{
+    MLX_TAKAGI_VIEW math;
+    EVP_PKEY *src = EVP_PKEY_Q_keygen(testctx, NULL, "RSA3072MLKEM768");
+    EVP_PKEY *peer = EVP_PKEY_Q_keygen(testctx, NULL, "RSA3072MLKEM768");
+    MLX_KEY *key, *other;
+    unsigned char wire[8][MLX_RSA_BYTES] = { { 0 } };
+    unsigned char left[32], right[32];
+    BIGNUM *v = BN_new();
+    int ok = 0;
+
+    if (src == NULL || peer == NULL || v == NULL)
+        goto end;
+    key = src->keydata;
+    other = peer->keydata;
+    TEST_info("Takagi single and paired taint backend: %s",
+        ossl_mlx_ifma_capable() ? "AVX-IFMA" : "scalar");
+    wire[0][MLX_RSA_BYTES - 1] = 8;
+    wire[3][MLX_RSA_BYTES - 1] = 1;
+    mlx_record_view(&math, key->takagi);
+    if (!BN_lshift1(v, &math.p.N)
+        || BN_bn2binpad(v, wire[1], MLX_RSA_BYTES) != MLX_RSA_BYTES
+        || BN_bn2binpad(&math.n.N, wire[5], MLX_RSA_BYTES) != MLX_RSA_BYTES
+        || BN_copy(v, &math.n.N) == NULL || !BN_sub_word(v, 1)
+        || BN_bn2binpad(v, wire[4], MLX_RSA_BYTES) != MLX_RSA_BYTES)
+        goto end;
+    memset(wire[6], 0xff, MLX_RSA_BYTES);
+    memcpy(wire[7], wire[0], MLX_RSA_BYTES);
+    classify_takagi_key(key->takagi, 1);
+    classify_takagi_key(other->takagi, 1);
+    ossl_mlx_diag.taint_plaintext = 1;
+    for (size_t i = 0; i < OSSL_NELEM(wire); i++) {
+        ossl_mlx_diag.inject_fault = i == 7;
+        if (!mlx_takagi_decap_one(key, wire[i], MLX_RSA_BYTES, left))
+            goto done;
+        ossl_mlx_diag.inject_fault = i == 7;
+        if (!mlx_takagi_decap_pair(key, wire[i], MLX_RSA_BYTES, left,
+                other, wire[(i + 1) % OSSL_NELEM(wire)], MLX_RSA_BYTES, right))
+            goto done;
+    }
+    ok = 1;
+done:
+    ossl_mlx_diag.inject_fault = ossl_mlx_diag.taint_plaintext = 0;
+    classify_takagi_key(key->takagi, 0);
+    classify_takagi_key(other->takagi, 0);
+end:
+    BN_clear_free(v);
+    EVP_PKEY_free(src);
+    EVP_PKEY_free(peer);
+    return ok;
+}
+#endif
+
+static int test_takagi_grid_promotion(void)
+{
+    MLX_EPOCH_FRAME f;
+    MLX_CHECKOUT checkout;
+    int ok = 0;
+
+    for (int shared = 0; shared <= 1; shared++) {
+        if (!mlx_epoch_init(&f, 8))
+            return 0;
+        while (f.filled_count < f.frame_keys) {
+            MLX_TAKAGI_KEY *k = OPENSSL_zalloc(sizeof(*k));
+
+            if (k == NULL)
+                goto end;
+            f.keys[f.filled_count++] = k;
+        }
+        if (!mlx_epoch_activate(&f, shared ? MLX_MODE_4 : MLX_MODE_1))
+            goto end;
+        for (uint32_t i = 0; i < f.capacity; i++) {
+            if (!TEST_true(mlx_epoch_checkout(&f, &checkout)))
+                goto end;
+            if (shared)
+                ok = TEST_ptr(checkout.left->blinding_lock) && TEST_ptr(checkout.right->blinding_lock);
+            else
+                ok = TEST_ptr_null(checkout.left->blinding_lock) && TEST_ptr_null(checkout.right);
+            mlx_checkout_release_retired(&checkout);
+            mlx_takagi_key_free(checkout.left);
+            mlx_takagi_key_free(checkout.right);
+            if (!ok)
+                goto end;
+        }
+        mlx_epoch_clear(&f);
+    }
+    return 1;
+end:
+    mlx_epoch_clear(&f);
+    return 0;
+}
+
+static int test_takagi_edges(void)
+{
+    MLX_TAKAGI_VIEW math;
+    EVP_PKEY *src = NULL, *dup = NULL;
+    MLX_KEY *key, *copy;
+    BN_CTX *ctx = BN_CTX_new();
+    BIGNUM *z = BN_new(), *v = BN_new();
+    unsigned char ct[MLX_RSA_BYTES], expected[32], result[32], invalid[5][32];
+    int ok = 0;
+
+    if (!TEST_ptr(v) || !TEST_ptr(z) || !TEST_ptr(ctx)
+        || !TEST_ptr(src = EVP_PKEY_Q_keygen(testctx, NULL, "RSA3072MLKEM768")))
+        goto end;
+    key = src->keydata;
+    if (!TEST_ptr(key->takagi))
+        goto end;
+    mlx_record_view(&math, key->takagi);
+    if (!TEST_uint_eq(key->takagi->blind_uses, 0)
+        || !TEST_ptr_null(key->takagi->blinding_lock)
+        || !TEST_int_eq(BN_num_bits(&math.n.N), 3072)
+        || !TEST_ulong_eq(BN_mod_word(&math.p.N, 3), 2)
+        || !TEST_ulong_eq(BN_mod_word(&math.q.N, 3), 2))
+        goto end;
+    for (int i = 0; i < 38; i++) {
+        if (i < 2) {
+            if (!BN_set_word(v, i))
+                goto end;
+        } else if (i < 4) {
+            if (BN_copy(v, &math.n.N) == NULL || !BN_sub_word(v, i == 2))
+                goto end;
+        } else if (i > 4) {
+            if (!BN_priv_rand_range_ex(v, &math.q.N, 128, ctx)
+                || !BN_add_word(v, 1) || !BN_mul(v, v, &math.p.N, ctx))
+                goto end;
+        }
+        if (i == 4)
+            memset(ct, 0xff, sizeof(ct));
+        else if (!TEST_int_eq(BN_bn2binpad(v, ct, sizeof(ct)), sizeof(ct)))
+            goto end;
+#ifdef OSSL_MLX_DIAGNOSTICS
+        ossl_mlx_diag.dummy_seen = 0;
+        ossl_mlx_diag.inspect_dummy = i < 5;
+#endif
+        if (!TEST_true(takagi_reject_digest(key, ct, expected))
+            || !TEST_true(mlx_takagi_decap_one(key, ct, sizeof(ct), result))
+            || !TEST_mem_eq(result, 32, expected, 32)
+            || !TEST_true(mlx_takagi_decap_one(key, ct, sizeof(ct), result))
+            || !TEST_mem_eq(result, 32, expected, 32))
+            goto end;
+#ifdef OSSL_MLX_DIAGNOSTICS
+        if (!TEST_int_eq(ossl_mlx_diag.dummy_seen, i < 5 ? 2 : 0))
+            goto end;
+        ossl_mlx_diag.inspect_dummy = 0;
+#endif
+        if (i < 5) {
+            for (int j = 0; j < i; j++)
+                if (!TEST_mem_ne(invalid[j], 32, expected, 32))
+                    goto end;
+            memcpy(invalid[i], expected, 32);
+        }
+    }
+    for (int i = 0; i < 33; i++) {
+        if (i == 0) {
+            if (!BN_set_word(z, 2))
+                goto end;
+        } else if (!BN_priv_rand_range_ex(z, &math.p.N, 128, ctx)
+                   || !BN_mod_add(z, z, BN_value_one(), &math.p.N, ctx)
+                   || !BN_mul(z, BN_is_zero(z) ? BN_value_one() : z, &math.q.N, ctx)) {
+            goto end;
+        }
+        if (!TEST_true(takagi_vector(key, z, ctx, ct, expected))
+            || !TEST_true(mlx_takagi_decap_one(key, ct, sizeof(ct), result))
+            || !TEST_mem_eq(result, 32, expected, 32))
+            goto end;
+    }
+#if defined(OSSL_MLX_DIAGNOSTICS) && !defined(NDEBUG)
+    ossl_mlx_diag.inject_fault = 1;
+    if (!TEST_true(takagi_reject_digest(key, ct, expected))
+        || !TEST_true(mlx_takagi_decap_one(key, ct, sizeof(ct), result))
+        || !TEST_int_eq(ossl_mlx_diag.inject_fault, 0) || !TEST_mem_eq(result, 32, expected, 32))
+        goto end;
+#endif
+    memset(ct, 0xff, sizeof(ct));
+    if (!TEST_ptr(dup = EVP_PKEY_dup(src)))
+        goto end;
+    copy = dup->keydata;
+    if (!TEST_ptr(copy->takagi) || !TEST_uint_eq(copy->takagi->blind_uses, UINT_MAX)
+        || !TEST_ptr_null(copy->takagi->blinding_lock)
+        || !TEST_ptr_ne(copy->takagi->params.p, key->takagi->params.p)
+        || !TEST_mem_eq(copy->takagi->s_reject, 32, key->takagi->s_reject, 32))
+        goto end;
+    EVP_PKEY_free(src);
+    src = NULL;
+#ifdef OSSL_MLX_DIAGNOSTICS
+    ossl_mlx_diag.setups = 0;
+    ossl_mlx_diag.refreshes = 0;
+#endif
+    if (!TEST_false(mlx_takagi_decap_one(copy, ct, sizeof(ct) - 1, result)))
+        goto end;
+    for (int i = 0; i < 65; i++)
+        if (!TEST_true(mlx_takagi_decap_one(copy, ct, sizeof(ct), result))
+            || !TEST_mem_eq(result, 32, invalid[4], 32))
+            goto end;
+#ifdef OSSL_MLX_DIAGNOSTICS
+    if (!TEST_int_eq(ossl_mlx_diag.setups, 1) || !TEST_uint_eq(ossl_mlx_diag.refreshes, 2))
+        goto end;
+#endif
+    ok = TEST_uint_eq(copy->takagi->blind_uses, 1) && TEST_ptr_null(copy->takagi->blinding_lock);
+end:
+#ifdef OSSL_MLX_DIAGNOSTICS
+    ossl_mlx_diag.inject_fault = ossl_mlx_diag.inspect_dummy = 0;
+#endif
+    EVP_PKEY_free(src);
+    EVP_PKEY_free(dup);
+    BN_free(v);
+    BN_clear_free(z);
+    BN_CTX_free(ctx);
+    return ok;
+}
+
+static int test_takagi_differential(void)
+{
+    BN_CTX *ctx = BN_CTX_secure_new_ex(testctx);
+    EVP_PKEY *keys[2] = { NULL, NULL };
+    unsigned char wire[2][MLX_RSA_BYTES], ref[2][32], out[2][32];
+    int ok = 0;
+
+    if (!TEST_ptr(ctx))
+        goto end;
+    for (int trial = 0; trial < 500; trial++) {
+        for (int j = 0; j < 2; j++) {
+            EVP_PKEY_free(keys[j]);
+            keys[j] = EVP_PKEY_Q_keygen(testctx, NULL, "RSA3072MLKEM768");
+            if (!TEST_ptr(keys[j])
+                || !TEST_true(takagi_vector(keys[j]->keydata, NULL, ctx, wire[j], ref[j]))
+                || !TEST_true(mlx_takagi_decap_one(keys[j]->keydata, wire[j], sizeof(wire[j]), out[j]))
+                || !TEST_mem_eq(out[j], 32, ref[j], 32))
+                goto end;
+        }
+        if (!TEST_true(mlx_takagi_decap_pair(keys[0]->keydata, wire[0], sizeof(wire[0]), out[0],
+                keys[1]->keydata, wire[1], sizeof(wire[1]), out[1]))
+            || !TEST_mem_eq(out[0], 32, ref[0], 32)
+            || !TEST_mem_eq(out[1], 32, ref[1], 32))
+            goto end;
+    }
+    ok = 1;
+end:
+    EVP_PKEY_free(keys[0]);
+    EVP_PKEY_free(keys[1]);
+    BN_CTX_free(ctx);
+    return ok;
+}
+
+static struct {
+    MLX_KEY *keys[2];
+    unsigned char ct[2][MLX_RSA_BYTES], ref[2][32];
+    int ok[4];
+    int evp;
+} takagi_handoff;
+
+static void takagi_worker(int id)
+{
+    unsigned char out[2][32];
+    int a = id & 1, b = 1 - a;
+
+#ifdef OSSL_MLX_DIAGNOSTICS
+    ossl_mlx_diag.setups = 0;
+#endif
+    for (int n = 0; n < 512; n++) {
+        if (takagi_handoff.evp) {
+            if (!mlx_takagi_decap_evp(takagi_handoff.keys[a], takagi_handoff.ct[a], MLX_RSA_BYTES, out[a]))
+                return;
+        } else if (n & 1) {
+            if (!mlx_takagi_decap_pair(takagi_handoff.keys[a], takagi_handoff.ct[a], MLX_RSA_BYTES, out[a],
+                    takagi_handoff.keys[b], takagi_handoff.ct[b], MLX_RSA_BYTES, out[b])
+                || CRYPTO_memcmp(out[b], takagi_handoff.ref[b], 32) != 0)
+                return;
+        } else if (!mlx_takagi_decap_one(takagi_handoff.keys[a], takagi_handoff.ct[a], MLX_RSA_BYTES, out[a])) {
+            return;
+        }
+        if (CRYPTO_memcmp(out[a], takagi_handoff.ref[a], 32) != 0)
+            return;
+    }
+#ifdef OSSL_MLX_DIAGNOSTICS
+    if (ossl_mlx_diag.setups != 0)
+        return;
+#endif
+    takagi_handoff.ok[id] = 1;
+}
+
+static void worker0(void) { takagi_worker(0); }
+static void worker1(void) { takagi_worker(1); }
+static void worker2(void) { takagi_worker(2); }
+static void worker3(void) { takagi_worker(3); }
+
+static int test_takagi_handoff(int evp)
+{
+    void (*const workers[])(void) = { worker0, worker1, worker2, worker3 };
+    EVP_PKEY *keys[2] = { NULL, NULL };
+    BN_CTX *ctx = BN_CTX_new();
+    thread_t threads[4];
+    int started = 0, ok = 0;
+
+    if (!TEST_ptr(ctx))
+        goto end;
+    memset(&takagi_handoff, 0, sizeof(takagi_handoff));
+    takagi_handoff.evp = evp;
+    for (int j = 0; j < 2; j++) {
+        if (!TEST_ptr(keys[j] = EVP_PKEY_Q_keygen(testctx, NULL, "RSA3072MLKEM768")))
+            goto end;
+        takagi_handoff.keys[j] = keys[j]->keydata;
+        if (!evp && !TEST_true(mlx_takagi_key_share(takagi_handoff.keys[j]->takagi)))
+            goto end;
+        if (!TEST_true(takagi_vector(takagi_handoff.keys[j], NULL, ctx, takagi_handoff.ct[j], takagi_handoff.ref[j])))
+            goto end;
+    }
+    while (started < 4 && run_thread(&threads[started], workers[started]))
+        started++;
+    ok = TEST_int_eq(started, 4);
+    for (int i = 0; i < started; i++) {
+        if (!wait_for_thread(threads[i]))
+            abort();
+        ok &= TEST_true(takagi_handoff.ok[i]);
+    }
+end:
+    EVP_PKEY_free(keys[0]);
+    EVP_PKEY_free(keys[1]);
+    BN_CTX_free(ctx);
+    return ok;
+}
+
+/* Enumerate the inverse relation independently at a size allowing all inputs. */
+static unsigned int small_power(unsigned int x, unsigned int e, unsigned int n)
+{
+    unsigned int r = 1;
+
+    for (; e != 0; e >>= 1) {
+        if (e & 1)
+            r = r * x % n;
+        x = x * x % n;
+    }
+    return r;
+}
+
+static int test_takagi_small(void)
+{
+    enum { P = 17, Q = 23, P2 = P * P, N = P2 * Q };
+    unsigned int roots[N] = { 0 };
+
+    /* With q = 19 even the units have collisions for e = 3. */
+    if (!TEST_uint_eq(small_power(2, 3, 5491), small_power(2 + 3 * P2, 3, 5491)))
+        return 0;
+    for (unsigned int z = 2; z <= N - 2; z++)
+        if (z % P != 0)
+            roots[small_power(z, 3, N)] = z;
+    for (unsigned int c = 0; c <= N; c++) {
+        unsigned int a = small_power(c % P, 10, P), m0 = a * c % P;
+        unsigned int t = (P2 + c % P2 - small_power(m0, 3, P2)) % P2;
+        unsigned int m2 = m0 + P * ((t / P) * 6 * a % P);
+        unsigned int mq = small_power(c % Q, 15, Q);
+        unsigned int m = m2 + P2 * ((mq + Q - m2 % Q) * 16 % Q);
+
+        if (c < 2 || c >= N - 1 || c % P == 0) {
+            if (c < N && !TEST_uint_eq(roots[c], 0))
+                return 0;
+        } else if (!TEST_uint_ne(roots[c], 0) || !TEST_uint_eq(t % P, 0)
+                   || !TEST_uint_eq(m, roots[c]) || !TEST_uint_eq(small_power(m, 3, N), c)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 int setup_tests(void)
 {
     int test_rand = 0;
@@ -735,6 +1960,26 @@ int setup_tests(void)
     ADD_TEST(test_ml_kem);
     ADD_TEST(test_ml_kem_from_data_propq);
     ADD_TEST(test_ml_kem_key_immutable);
+    ADD_TEST(test_modexp4);
+    ADD_TEST(test_mr4_witness);
+    ADD_TEST(test_takagi_small);
+#ifdef OSSL_MLX_DIAGNOSTICS
+    ADD_TEST(test_takagi_short_blinding);
+# ifdef OPENSSL_CONSTANT_TIME_VALIDATION
+    ADD_TEST(test_rsa_scalar_encap_taint);
+    ADD_TEST(test_takagi_taint);
+# endif
+#endif
+    ADD_TEST(test_takagi_edges);
+    ADD_TEST(test_takagi_grid_promotion);
+    ADD_ALL_TESTS(test_takagi_handoff, 2);
+    ADD_TEST(test_takagi_differential);
+    ADD_ALL_TESTS(test_rsa_euler_residue, 2);
+    ADD_TEST(test_rsa_crt3);
+    ADD_TEST(test_rsa_mlkem_wire_format);
+    ADD_TEST(test_rsa_scaled_cube);
+    ADD_TEST(test_rsa_mlkem_wire_modulus);
+    ADD_TEST(test_rsa_mlkem_two_moduli);
 #ifndef OPENSSL_NO_EC
     ADD_ALL_TESTS(test_mlx_kem_dup_partial_selection, OSSL_NELEM(mlx_kem_algs));
     ADD_ALL_TESTS(test_mlx_kem_set_params_immutable, OSSL_NELEM(mlx_kem_algs));

@@ -166,6 +166,35 @@ Appending a set of groups to C<DEFAULT> using only C<:> separators appends those
 groups to the built-in default list's last tuple.
 Additional tuples can be appended by use of the C</> separator.
 
+The default provider offers B<RSA3072MLKEM768> as an experimental TLS 1.3
+group at private-use code point C<0xFEFF>.  To require this key exchange,
+set the minimum protocol version to TLS 1.3 and use C<RSA3072MLKEM768> as
+the entire group list on both peers. Each client key share contains a fresh
+ML-KEM-768 public key followed by one 3072-bit RSA modulus or an ordered pair
+of such moduli. For the pool's reuse policy see L<SSL_CTX_set_mlx_pool_config(3)>.
+By default, C<rsa-kem-keygen = takagi-p2q> generates independent 1024-bit
+primes p and q and forms N = p squared times q. The client keeps the
+factors in a private ephemeral key and uses Takagi lifting for decapsulation.
+Only the public modulus is sent to the server. To compare with ordinary
+two-prime RSA, set C<rsa-kem-keygen = stock> in the default provider's
+configuration section. This uses OpenSSL's general RSA key generator
+and the same wire format as the default Takagi generator.
+
+The client sends the 1184-byte ML-KEM public key followed by one or two
+384-byte big-endian RSA moduli. The public exponent is fixed at 3. The
+server sends the 1088-byte ML-KEM ciphertext followed by one 384-byte RSA
+ciphertext per modulus, in the same order. With one modulus the TLS key
+schedule takes the 32-byte RSA-KEM secret followed by the 32-byte ML-KEM
+secret. With two moduli it takes the byte C<0x02>, the left and right
+32-byte RSA-KEM secrets, and the 32-byte ML-KEM secret, in that order.
+RSA-KEM uses KDF3 with SHA-256 and empty otherInfo as specified in RFC
+9690, Appendix A. For each correctly sized RSA ciphertext, the client
+substitutes the first 32 bytes of SHAKE256 over its 32-byte per-key
+rejection seed and the original ciphertext if the ciphertext is outside
+the interval from 2 through N - 2 (inclusive, where N is the RSA modulus)
+or divisible by the client's first RSA factor. Debug builds also check
+the recovered representative by cubing it.
+
 The B<DEFAULT> list selects B<X25519MLKEM768> as one of the predicted keyshares.
 In rare cases this can lead to failures or timeouts because the resulting
 larger TLS Client Hello message may no longer fit in a single TCP segment and

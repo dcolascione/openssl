@@ -44,8 +44,8 @@ typedef struct tls_group_constants_st {
  * must be independent of compile-time options.
  *
  * For the FFDHE groups, the security bit values are as given by
- * BN_security_bits().  For the ML-KEM hybrids these are the ML-KEM security
- * bits.
+ * BN_security_bits(). The EC hybrids use the ML-KEM security bits.
+ * RSA3072MLKEM768 reports the 128-bit strength of its RSA component.
  */
 static const TLS_GROUP_CONSTANTS group_list[] = {
     /*  0 */ { OSSL_TLS_GROUP_ID_sect163k1, 80, TLS1_VERSION, TLS1_2_VERSION, DTLS1_VERSION, DTLS1_2_VERSION, 0 },
@@ -96,6 +96,7 @@ static const TLS_GROUP_CONSTANTS group_list[] = {
     /* 45 */ { OSSL_TLS_GROUP_ID_curveSM2MLKEM768, ML_KEM_768_SECBITS, TLS1_3_VERSION, 0, DTLS1_3_VERSION, 0, 1 },
     /* 46 */ { OSSL_TLS_GROUP_ID_MLKEM512X25519, ML_KEM_512_SECBITS, TLS1_3_VERSION, 0, DTLS1_3_VERSION, 0, 1 },
     /* 47 */ { OSSL_TLS_GROUP_ID_SecP256r1MLKEM512, ML_KEM_512_SECBITS, TLS1_3_VERSION, 0, DTLS1_3_VERSION, 0, 1 },
+    /* 48 */ { OSSL_TLS_GROUP_ID_RSA3072MLKEM768, 128, TLS1_3_VERSION, TLS1_3_VERSION, -1, -1, 1 },
 };
 
 #define TLS_GROUP_ENTRY(tlsname, realname, algorithm, idx)              \
@@ -184,6 +185,9 @@ static const OSSL_PARAM param_group_list[][11] = {
     TLS_GROUP_ENTRY("MLKEM512", "", "ML-KEM-512", 38),
     TLS_GROUP_ENTRY("MLKEM768", "", "ML-KEM-768", 39),
     TLS_GROUP_ENTRY("MLKEM1024", "", "ML-KEM-1024", 40),
+#ifndef FIPS_MODULE
+    TLS_GROUP_ENTRY("RSA3072MLKEM768", "", "RSA3072MLKEM768", 48),
+#endif
 #endif
 #ifndef OPENSSL_NO_EC
 #ifndef FIPS_MODULE

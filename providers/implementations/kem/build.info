@@ -17,10 +17,9 @@ IF[{- !$disabled{ec} -}]
 ENDIF
 
 IF[{- !$disabled{'ml-kem'} -}]
-  IF[{- !$disabled{ec} -}]
-    SOURCE[$TLS_ML_KEM_HYBRID_GOAL]=mlx_kem.c
-  ENDIF
+  SOURCE[$TLS_ML_KEM_HYBRID_GOAL]=mlx_kem.c
   SOURCE[$ML_KEM_GOAL] = ml_kem_kem.c
+  SOURCE[../../libdefault.a]=rsa_mlkem.c mlx_cube.c mlx_takagi.c
 ENDIF
 
 SOURCE[$TEMPLATE_KEM_GOAL]=template_kem.c

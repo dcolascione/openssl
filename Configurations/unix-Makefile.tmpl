@@ -162,7 +162,11 @@ FIPSMODULENAME={- die "More that one FIPS module" if scalar @fipsmodules > 1;
 PROGRAMS={- join(" \\\n" . ' ' x 9,
                  fill_lines(" ", $COLUMNS - 9,
                             map { platform->bin($_) }
+                            grep { !$unified_info{attributes}->{programs}->{$_}->{explicit} }
                             @{$unified_info{programs}})) -}
+EXPLICIT_PROGRAMS={- join(" ", map { platform->bin($_) }
+                          grep { $unified_info{attributes}->{programs}->{$_}->{explicit} }
+                          @{$unified_info{programs}}) -}
 SCRIPTS={- join(" \\\n" . ' ' x 8,
                 fill_lines(" ", $COLUMNS - 8, @{$unified_info{scripts}})) -}
 {- output_off() if $disabled{makedepend}; "" -}
@@ -701,6 +705,36 @@ help: ## Show this help screen
 	@$(PERL) $(SRCDIR)/util/help.pl $(BLDDIR)/Makefile
 
 ##@ Testing
+{- dependmagic('rsa-kem-tests', 'Run the RSA-KEM, TLS group, and key pool tests'); -}: test/ml_kem_evp_extra_test test/mlx_pool_test test/tls13groupselection_test util/wrap.pl link-utils
+	"$(MAKE)" run_tests TESTS="test_evp_extra_ml_kem test_mlx_pool test_tls13groupselection"
+
+{- dependmagic('rsa-kem-tls-bench', 'Measure verified in-memory TLS handshake throughput and latency'); -}: test/rsa_pool_tls_bench FORCE
+	taskset -c 0-7 test/rsa_pool_tls_bench >rsa-kem-tls-perf.tsv.new
+	mv rsa-kem-tls-perf.tsv.new rsa-kem-tls-perf.tsv
+
+RSA_KEM_SERVER_CPUS=0-3
+{- dependmagic('rsa-kem-server-bench', 'Measure interleaved server TLS flights and hybrid encapsulations'); -}: test/rsa_pool_tls_bench FORCE
+	taskset -c $(RSA_KEM_SERVER_CPUS) test/rsa_pool_tls_bench --server >rsa-kem-server-perf.tsv.new
+	mv rsa-kem-server-perf.tsv.new rsa-kem-server-perf.tsv
+
+{- dependmagic('rsa-kem-client-bench', 'Measure pool-ready client handshakes against classical and hybrid exchanges'); -}: test/rsa_pool_tls_bench FORCE
+	taskset -c 0-3 test/rsa_pool_tls_bench --client "$(SRCDIR)/apps/server.pem" "$(SRCDIR)/test/certs/rootcert.pem" >rsa-kem-client-perf.tsv.new
+	mv rsa-kem-client-perf.tsv.new rsa-kem-client-perf.tsv
+
+{- dependmagic('rsa-kem-share-bench', 'Measure ready-pool key-share component costs'); -}: test/rsa_pool_tls_bench FORCE
+	taskset -c 0-3 test/rsa_pool_tls_bench --share >rsa-kem-share-perf.tsv.new
+	mv rsa-kem-share-perf.tsv.new rsa-kem-share-perf.tsv
+
+RSA_KEM_REPORT=rsa-kem-perf
+RSA_KEM_ARGS=
+rsa-kem-pool-bench: FORCE ## Run only the pinned Linux RSA-KEM pool benchmarks
+	$(MAKE) rsa-kem-bench RSA_KEM_ARGS=--pool-only RSA_KEM_REPORT=rsa-kem-pool-perf
+
+{- dependmagic('rsa-kem-bench', 'Run the full pinned Linux RSA-KEM benchmark suite'); -}: test/rsa_kem_bench FORCE
+	python3 "$(SRCDIR)/test/rsa_kem_perf.py" $(RSA_KEM_ARGS) "$(BLDDIR)" >$(RSA_KEM_REPORT).tsv.new 2>$(RSA_KEM_REPORT).txt.new || { cat $(RSA_KEM_REPORT).txt.new >&2; exit 1; }
+	mv $(RSA_KEM_REPORT).txt.new $(RSA_KEM_REPORT).txt
+	mv $(RSA_KEM_REPORT).tsv.new $(RSA_KEM_REPORT).tsv
+
 test: tests ## Run tests (alias of "tests")
 {- dependmagic('tests', 'Run tests'); -}: build_programs_nodep build_modules_nodep link-utils
 	"$(MAKE)" run_tests
@@ -765,7 +799,7 @@ clean: libclean ## Clean the workspace, keep the configuration
 	$(RM) $(MANDOCS5)
 	$(RM) $(MANDOCS7)
 	$(RM) doc/man/.mandocs.stamp
-	$(RM) $(PROGRAMS) $(TESTPROGS) $(MODULES) $(FIPSMODULE) $(SCRIPTS)
+	$(RM) $(PROGRAMS) $(EXPLICIT_PROGRAMS) $(TESTPROGS) $(MODULES) $(FIPSMODULE) $(SCRIPTS)
 	$(RM) $(GENERATED_MANDATORY) $(GENERATED)
 	$(RM) core
 	$(RM) tags TAGS doc-nits md-nits
@@ -2187,6 +2221,8 @@ EOF
       my $utlibs = $unified_info{unit_test_libs}->{$args{bin}};
       $utlibs = $utlibs ne '' ? ' ' . $utlibs : '' if defined $utlibs;
       $utlibs //= '';
+      my $ex_libs = $unified_info{attributes}->{programs}->{$args{bin}}->{ex_libs};
+      push @linklibs, $ex_libs if defined $ex_libs;
       my $linkflags = join("", map { $_." " } @linkdirs);
       my $linklibs = join("", map { $_." " } @linklibs);
       my $cmd = '$(CC)';

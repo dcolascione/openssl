@@ -18,6 +18,7 @@
 #include <openssl/rand.h>
 #include "prov/implementations.h"
 #include "prov/names.h"
+#include "crypto/mlx_modexp.h"
 #include "prov/mlx_kem.h"
 #include "prov/provider_ctx.h"
 #include "prov/providercommon.h"
@@ -138,6 +139,64 @@ static int mlx_kem_get_ctx_params(void *vctx, OSSL_PARAM params[])
 }
 #endif
 
+/* TLS feeds this ordered concatenation into its HKDF key schedule. */
+static size_t hybrid_secret_bytes(const MLX_KEY *key)
+{
+    return ML_KEM_SHARED_SECRET_BYTES + key->xinfo->shsec_bytes
+        + (key->n_mod == 2 ? 1 + key->xinfo->shsec_bytes : 0);
+}
+
+static size_t ml_secret_offset(const MLX_KEY *key)
+{
+    if (mlx_is_rsa(key))
+        return hybrid_secret_bytes(key) - ML_KEM_SHARED_SECRET_BYTES;
+    return key->xinfo->ml_kem_slot * key->xinfo->shsec_bytes;
+}
+
+#ifndef FIPS_MODULE
+static int rsa_hybrid_encap(const MLX_KEY *key, unsigned char *secret,
+    unsigned char *ciphertext)
+{
+    MLX_KEY half = *key;
+
+    if (key->n_mod == 2)
+        *secret++ = 0x02;
+    if (ossl_mlx_ifma_capable())
+        return ossl_mlx_rsa_encap_ifma(key, secret, ciphertext);
+    for (unsigned int i = 0; i < key->n_mod; i++) {
+        half.xkey = i == 0 ? key->xkey : key->xkey_right;
+        if (!ossl_mlx_rsa_kem(&half, NULL, secret + i * 32,
+                ciphertext + i * MLX_RSA_BYTES, NULL))
+            return 0;
+    }
+    return 1;
+}
+
+static int rsa_hybrid_decap(const MLX_KEY *key, const unsigned char *ct,
+    unsigned char *secret)
+{
+    EVP_PKEY_CTX *ctx;
+    int ret;
+
+    if (key->n_mod == 2) {
+        MLX_KEY right = { .libctx = key->libctx, .propq = key->propq,
+            .takagi = key->takagi_right };
+
+        *secret++ = 0x02;
+        return mlx_takagi_decap_pair(key, ct, MLX_RSA_BYTES, secret,
+            &right, ct + MLX_RSA_BYTES, MLX_RSA_BYTES, secret + 32);
+    }
+    if (key->pool != NULL)
+        return mlx_takagi_decap_one(key, ct, MLX_RSA_BYTES, secret);
+    if (key->takagi != NULL)
+        return mlx_takagi_decap_evp(key, ct, MLX_RSA_BYTES, secret);
+    ctx = EVP_PKEY_CTX_new_from_pkey(key->libctx, key->xkey, key->propq);
+    ret = ctx != NULL && ossl_mlx_rsa_kem(key, ctx, secret, NULL, ct);
+    EVP_PKEY_CTX_free(ctx);
+    return ret;
+}
+#endif
+
 static int mlx_kem_encapsulate(void *vctx, unsigned char *ctext, size_t *clen,
     unsigned char *shsec, size_t *slen)
 {
@@ -155,8 +214,8 @@ static int mlx_kem_encapsulate(void *vctx, unsigned char *ctext, size_t *clen,
         ERR_raise(ERR_LIB_PROV, PROV_R_MISSING_KEY);
         return 0;
     }
-    encap_clen = key->minfo->ctext_bytes + key->xinfo->pubkey_bytes;
-    encap_slen = ML_KEM_SHARED_SECRET_BYTES + key->xinfo->shsec_bytes;
+    encap_clen = key->minfo->ctext_bytes + mlx_public_xbytes(key);
+    encap_slen = hybrid_secret_bytes(key);
 
     if (ctext == NULL) {
         if (clen == NULL && slen == NULL)
@@ -201,7 +260,7 @@ static int mlx_kem_encapsulate(void *vctx, unsigned char *ctext, size_t *clen,
     encap_clen = key->minfo->ctext_bytes;
     encap_slen = ML_KEM_SHARED_SECRET_BYTES;
     cbuf = ctext + ml_kem_slot * key->xinfo->pubkey_bytes;
-    sbuf = shsec + ml_kem_slot * key->xinfo->shsec_bytes;
+    sbuf = shsec + ml_secret_offset(key);
     ctx = EVP_PKEY_CTX_new_from_pkey(key->libctx, key->mkey, key->propq);
     OSSL_USDT_new_child(vctx, ctx);
     if (ctx == NULL
@@ -239,6 +298,13 @@ static int mlx_kem_encapsulate(void *vctx, unsigned char *ctext, size_t *clen,
      */
     cbuf = ctext + (1 - ml_kem_slot) * key->minfo->ctext_bytes;
     encap_clen = key->xinfo->pubkey_bytes;
+#ifndef FIPS_MODULE
+    if (mlx_is_rsa(key)) {
+        ctx = NULL;
+        ret = rsa_hybrid_encap(key, shsec, cbuf);
+        goto end;
+    }
+#endif
     ctx = EVP_PKEY_CTX_new_from_pkey(key->libctx, key->xkey, key->propq);
     OSSL_USDT_new_child(vctx, ctx);
     if (ctx == NULL
@@ -279,7 +345,7 @@ end:
     /* Erase any partial shared secret on failure */
     if (ret == 0)
         OPENSSL_cleanse(shsec,
-            ML_KEM_SHARED_SECRET_BYTES + key->xinfo->shsec_bytes);
+            hybrid_secret_bytes(key));
     EVP_PKEY_free(xkey);
     OSSL_USDT_release_context(ctx);
     EVP_PKEY_CTX_free(ctx);
@@ -294,13 +360,20 @@ static int mlx_kem_decapsulate(void *vctx, uint8_t *shsec, size_t *slen,
     EVP_PKEY *xkey = NULL;
     const uint8_t *cbuf;
     uint8_t *sbuf;
-    size_t decap_slen = ML_KEM_SHARED_SECRET_BYTES + key->xinfo->shsec_bytes;
-    size_t decap_clen = key->minfo->ctext_bytes + key->xinfo->pubkey_bytes;
+    size_t decap_slen = hybrid_secret_bytes(key);
+    size_t decap_clen = key->minfo->ctext_bytes + mlx_public_xbytes(key);
     int ml_kem_slot = key->xinfo->ml_kem_slot;
     int ret = 0;
 
     if (!mlx_kem_have_prvkey(key)) {
         ERR_raise(ERR_LIB_PROV, PROV_R_MISSING_KEY);
+        return 0;
+    }
+
+    if ((shsec != NULL || (mlx_is_rsa(key) && ctext != NULL))
+        && (ctext == NULL || clen != decap_clen)) {
+        ERR_raise_data(ERR_LIB_PROV, PROV_R_WRONG_CIPHERTEXT_SIZE,
+            "wrong decapsulation input ciphertext size: %zu", clen);
         return 0;
     }
 
@@ -321,18 +394,12 @@ static int mlx_kem_decapsulate(void *vctx, uint8_t *shsec, size_t *slen,
     } else {
         *slen = decap_slen;
     }
-    if (clen != decap_clen) {
-        ERR_raise_data(ERR_LIB_PROV, PROV_R_WRONG_CIPHERTEXT_SIZE,
-            "wrong decapsulation input ciphertext size: %lu",
-            (unsigned long)clen);
-        return 0;
-    }
 
     /* ML-KEM decapsulation */
     decap_clen = key->minfo->ctext_bytes;
     decap_slen = ML_KEM_SHARED_SECRET_BYTES;
     cbuf = ctext + ml_kem_slot * key->xinfo->pubkey_bytes;
-    sbuf = shsec + ml_kem_slot * key->xinfo->shsec_bytes;
+    sbuf = shsec + ml_secret_offset(key);
     ctx = EVP_PKEY_CTX_new_from_pkey(key->libctx, key->mkey, key->propq);
     OSSL_USDT_new_child(vctx, ctx);
     if (ctx == NULL
@@ -347,12 +414,19 @@ static int mlx_kem_decapsulate(void *vctx, uint8_t *shsec, size_t *slen,
     }
     OSSL_USDT_release_context(ctx);
     EVP_PKEY_CTX_free(ctx);
+    ctx = NULL;
 
     /* ECDH decapsulation */
     decap_clen = key->xinfo->pubkey_bytes;
     decap_slen = key->xinfo->shsec_bytes;
     cbuf = ctext + (1 - ml_kem_slot) * key->minfo->ctext_bytes;
     sbuf = shsec + (1 - ml_kem_slot) * ML_KEM_SHARED_SECRET_BYTES;
+#ifndef FIPS_MODULE
+    if (mlx_is_rsa(key)) {
+        ret = rsa_hybrid_decap(key, cbuf, shsec);
+        goto end;
+    }
+#endif
     ctx = EVP_PKEY_CTX_new_from_pkey(key->libctx, key->xkey, key->propq);
     OSSL_USDT_new_child(vctx, ctx);
     if (ctx == NULL
@@ -375,7 +449,7 @@ end:
     /* Erase any partial shared secret on failure */
     if (ret == 0)
         OPENSSL_cleanse(shsec,
-            ML_KEM_SHARED_SECRET_BYTES + key->xinfo->shsec_bytes);
+            hybrid_secret_bytes(key));
     OSSL_USDT_release_context(ctx);
     EVP_PKEY_CTX_free(ctx);
     EVP_PKEY_free(xkey);

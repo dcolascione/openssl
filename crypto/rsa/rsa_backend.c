@@ -563,6 +563,11 @@ RSA *ossl_rsa_dup(const RSA *rsa, int selection)
     dupkey->pss_params = rsa->pss_params;
 
 #ifndef FIPS_MODULE
+    if ((selection & OSSL_KEYMGMT_SELECT_PRIVATE_KEY) != 0) {
+        memcpy(dupkey->s_reject, rsa->s_reject, sizeof(dupkey->s_reject));
+        dupkey->hybrid_kem_private = rsa->hybrid_kem_private;
+    }
+
     /* multiprime */
     if ((selection & OSSL_KEYMGMT_SELECT_PRIVATE_KEY) != 0
         && (pnum = sk_RSA_PRIME_INFO_num(rsa->prime_infos)) > 0) {

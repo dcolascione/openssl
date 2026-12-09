@@ -19,6 +19,7 @@
 #include "crypto/bn.h"
 #include <openssl/rand.h>
 #include "rsa_local.h"
+#include "internal/mlx_diagnostics.h"
 
 int RSA_bits(const RSA *r)
 {
@@ -140,8 +141,13 @@ BN_BLINDING *RSA_setup_blinding(RSA *rsa, BN_CTX *in_ctx)
         }
         BN_with_flags(n, rsa->n, BN_FLG_CONSTTIME);
 
+        MLX_BEGIN(start);
+#ifdef OSSL_MLX_DIAGNOSTICS
+        ossl_mlx_diag.setups++;
+#endif
         ret = BN_BLINDING_create_param(NULL, e, n, ctx, rsa->meth->bn_mod_exp,
             rsa->_method_mod_n);
+        MLX_END(start, blind_ns);
         /* We MUST free n before any further use of rsa->n */
         BN_free(n);
     }

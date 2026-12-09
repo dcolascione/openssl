@@ -1,0 +1,90 @@
+=pod
+
+=head1 NAME
+
+SSL_CTX_set_mlx_pool_config - configure the RSA3072MLKEM768 client key pool
+
+=head1 SYNOPSIS
+
+ #include <openssl/ssl.h>
+
+ int SSL_CTX_set_mlx_pool_config(SSL_CTX *ctx, const MLX_POOL_CONFIG *config);
+
+=head1 DESCRIPTION
+
+SSL_CTX_set_mlx_pool_config() copies I<config> into I<ctx> for future
+client key shares in the experimental TLS 1.3 group RSA3072MLKEM768.
+Key generation starts when a client first requests a share. An application
+can initialize the configuration with C<MLX_POOL_CONFIG_DEFAULT> and
+override individual fields before passing it to this function.
+
+=over 4
+
+=item I<max_uses>
+
+Upper bound on handshakes per RSA key. A value of 1 or 2 gives each
+handshake a fresh RSA key. With larger values the client can offer a
+pair of RSA keys under load. Each pair is offered at most once. A value
+of 0 removes the explicit use limit. The default is 8.
+
+=item I<max_key_ttl_ms>
+
+Maximum time in milliseconds that a set of RSA keys remains available
+for paired checkouts. A handshake that already advertised a key retains
+its reference until it processes the peer's response or is torn down.
+The default is 30000.
+
+=item I<max_memory_bytes>
+
+The pool divides this budget by 4096, rounding down to a whole number
+of RSA key slots. Keys held by the pool and reservations for generation
+consume slots. The minimum is C<MLX_POOL_MIN_MEMORY_BYTES> (two slots)
+and the default is 512 KiB (128 slots). Actual allocations can exceed
+the budget because records are allocated in blocks of up to four and the
+secure heap can round block sizes up. Outstanding handshakes can retain
+records after the pool releases them.
+
+=item I<max_pfs_latency_ms>
+
+How long the client is willing to wait at low inventory for a fresh
+single-key share. The default of 0 permits an immediate switch to a
+pair. The controller also accounts for the observed extra time needed
+to decapsulate a pair. C<UINT64_MAX> always waits for a single-use key.
+Cold-start key generation can take longer than the configured latency.
+
+=back
+
+Replacing the configuration retires the old pool. Handshakes that have
+already advertised a share can finish with that share. Each handshake
+generates a fresh ML-KEM key pair in both wire shapes.
+
+With thread-pool support compiled in, each active default Takagi pool can
+start one to eight generation threads, targeting half the effective CPU
+count rounded down and clamped to this range. Paired reuse can start one
+additional expiry thread. These threads are independent of the library
+context's L<OSSL_set_max_threads(3)> setting, including a setting of zero.
+Builds without thread-pool support generate single-use RSA keys synchronously.
+
+Prefork applications should create their client contexts in each worker
+after the fork. If the parent has already used a pool, finish or abandon
+its handshakes and free their B<SSL> objects and pooled client contexts
+before forking. Use or teardown of an inherited active pool is unsupported.
+
+=head1 RETURN VALUES
+
+SSL_CTX_set_mlx_pool_config() returns 1 on success or 0 on failure.
+
+=head1 SEE ALSO
+
+L<SSL_CTX_new(3)>, L<SSL_CTX_set1_groups(3)>
+
+=head1 COPYRIGHT
+
+Copyright 2026 The OpenSSL Project Authors. All Rights Reserved.
+
+Licensed under the Apache License 2.0 (the "License"). You may not use
+this file except in compliance with the License. You can obtain a copy
+in the file LICENSE in the source distribution or at
+L<https://www.openssl.org/source/license.html>.
+
+=cut

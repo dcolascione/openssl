@@ -163,7 +163,7 @@ void ossl_ech_ctx_clear(OSSL_ECH_CTX *ce)
     return;
 }
 
-static void ech_free_stashed_key_shares(OSSL_ECH_CONN *ec)
+void ossl_ech_free_stashed_key_shares(OSSL_ECH_CONN *ec)
 {
     size_t i;
 
@@ -193,7 +193,7 @@ void ossl_ech_conn_clear(OSSL_ECH_CONN *ec)
     OPENSSL_free(ec->pub);
     OSSL_HPKE_CTX_free(ec->hpke_ctx);
     OPENSSL_free(ec->encoded_inner);
-    ech_free_stashed_key_shares(ec);
+    ossl_ech_free_stashed_key_shares(ec);
     return;
 }
 
@@ -2225,7 +2225,7 @@ int ossl_ech_stash_keyshares(SSL_CONNECTION *s)
 {
     size_t i;
 
-    ech_free_stashed_key_shares(&s->ext.ech);
+    ossl_ech_free_stashed_key_shares(&s->ext.ech);
     for (i = 0; i != s->s3.tmp.num_ks_pkey; i++) {
         s->ext.ech.ks_pkey[i] = s->s3.tmp.ks_pkey[i];
         if (EVP_PKEY_up_ref(s->ext.ech.ks_pkey[i]) != 1)
@@ -2251,7 +2251,7 @@ int ossl_ech_unstash_keyshares(SSL_CONNECTION *s)
         s->s3.tmp.ks_group_id[i] = s->ext.ech.ks_group_id[i];
     }
     s->s3.tmp.num_ks_pkey = s->ext.ech.num_ks_pkey;
-    ech_free_stashed_key_shares(&s->ext.ech);
+    ossl_ech_free_stashed_key_shares(&s->ext.ech);
     return 1;
 }
 #endif

@@ -1,263 +1,137 @@
-Welcome to the OpenSSL Project
-==============================
-
-[![openssl logo]][www.openssl.org]
+# My RSA-KEM experiment
 
-[![github actions ci badge]][github actions ci]
-[![Nightly OS Zoo ci badge](https://github.com/openssl/openssl/actions/workflows/os-zoo.yml/badge.svg?event=schedule)](https://github.com/openssl/openssl/actions/workflows/os-zoo.yml)
-[![Provider Compatibility](https://github.com/openssl/openssl/actions/workflows/provider-compatibility.yml/badge.svg)](https://github.com/openssl/openssl/actions/workflows/provider-compatibility.yml)
-[![Quic Interop](https://github.com/openssl/openssl/actions/workflows/run_quic_interop.yml/badge.svg)](https://github.com/openssl/openssl/actions/workflows/run_quic_interop.yml)
-[![Daily checks](https://github.com/openssl/openssl/actions/workflows/run-checker-daily.yml/badge.svg?event=schedule)](https://github.com/openssl/openssl/actions/workflows/run-checker-daily.yml)
-[![LFX Health Score](https://insights.linuxfoundation.org/api/badge/health-score?project=openssl)](https://insights.linuxfoundation.org/project/openssl)
+[Original OpenSSL README](README-OpenSSL.md) · [Implementation notes](README-RSA-KEM.md)
 
-OpenSSL is a robust, commercial-grade, full-featured Open Source Toolkit
-for the Transport Layer Security (TLS, formerly SSL), Datagram TLS (DTLS), and QUIC protocols.
-
-The protocol implementations are based on a full-strength general purpose
-cryptographic library, which can also be used stand-alone. Also included is a
-cryptographic module validated to conform with FIPS standards.
-
-OpenSSL is descended from the SSLeay library developed by Eric A. Young
-and Tim J. Hudson.
-
-The official Home Page of the OpenSSL Project is [www.openssl.org].
-
-Table of Contents
-=================
-
- - [Overview](#overview)
- - [Download](#download)
- - [Build and Install](#build-and-install)
- - [Documentation](#documentation)
- - [License](#license)
- - [Support](#support)
- - [Contributing](#contributing)
- - [Legalities](#legalities)
+I have produced spectacular results for my RSA-KEM experiment.
 
-Overview
-========
-
-The OpenSSL toolkit includes:
+**TLDR:** server cost is 15-21% LOWER than X25519+ML-KEM and 66%! lower than DHE-RSA. Client cost is complicated, but handshake latency (LNL, ex network) <1ms burst, ~4ms sustained once you go past ~1,100 handshake/s. Seems promising to me. Way faster than I expected: I wasn't expecting to beat X25519 with RSA!
 
-- **libssl**
-  an implementation of all TLS protocol versions up to TLSv1.3 ([RFC 8446]),
-  DTLS protocol versions up to DTLSv1.3 ([RFC 9147]) and
-  the QUIC version 1 protocol ([RFC 9000]).
+To get it out of the way: yes, this thing provides perfect forward secrecy. Yes, it's RSA-based. No, not every use of RSA is vulnerable to long-term key compromise. I use the same protocol structure we use to drive hybrid PQC KEX, but I replace the classical part with RSA, then optimize the hell out of it.
 
-- **libcrypto**
-  a full-strength general purpose cryptographic library. It constitutes the
-  basis of the TLS implementation, but can also be used independently.
+Why do this? Because RSA isn't based on discrete logarithms. Recent attacks are rumored to affect DLP generally, not only for elliptic curves, but also for EC-in-a-trenchcoat things like finite-field Diffie-Hellman (like you'd use with old RSA). Discrete logarithms delenda est.
 
-- **openssl**
-  the OpenSSL command line tool, a Swiss Army knife for cryptographic tasks,
-  testing and analyzing. It can be used for
-  - creation of key parameters
-  - creation of X.509 certificates, CSRs and CRLs
-  - calculation of message digests
-  - encryption and decryption
-  - SSL/TLS/DTLS and client and server tests
-  - QUIC client tests
-  - handling of S/MIME signed or encrypted mail
-  - and more...
+## So how does this RSA-KEM variant work?
 
-Download
-========
+### 1. Multi-power RSA
 
-For Production Use
-------------------
+Instead of using `N = p * q`, we use `N = p² * q`, which means we get more modulus for the same number of p and q bits.[^power] My p and q are both 1024-bit primes; the modulus is a full 3072 bits. Literature (Takagi, et al.) suggests it's basically as hard to factor as a "real" 3072 modulus. Multi-power RSA lets us run faster because we come out way ahead finding smaller primes.
 
-Source code tarballs of the official releases can be downloaded from
-[openssl-library.org/source/](https://openssl-library.org/source/).
-The OpenSSL project does not distribute the toolkit in binary form.
+### 2. Prime pooling and batch generation
 
-However, for a large variety of operating systems precompiled versions
-of the OpenSSL toolkit are available. In particular, on Linux and other
-Unix operating systems, it is normally recommended to link against the
-precompiled shared libraries provided by the distributor or vendor.
+For most uses of RSA, you're generating one key at a time, which takes ~180ms in stock OpenSSL. Obviously not acceptable for a connection latency. I a) add a prime pool mechanism that decouples modulus-generation latency from connection latency[^pool], and b) made a new key generating algorithm optimized for bulk operation[^bulk], not one key at a time.
 
-We also maintain a list of third parties that produce OpenSSL binaries for
-various Operating Systems (including Windows) on the [Binaries] page on our
-wiki.
+One typically does not make just one TLS connection. A browser can make dozens. Connections come in bursts, and we prepare ephemeral keypairs for KEM in advance. I use an adaptive approach that estimates the bandwidth-delay-product, as it were, of batch RSA key creation and sizes an internal queue to maximize throughput without wasting memory. When nothing is happening, we do no work.
 
-For Testing and Development
----------------------------
+### 3. Lighting the chip up like a Christmas tree
 
-Although testing and development could in theory also be done using
-the source tarballs, having a local copy of the git repository with
-the entire project history gives you much more insight into the
-code base.
+I have new vectorized kernels for prime discovery. We use every execution unit we can get our hands on (IFMA, scalar multiplier) in braided, unrolled loops to find tons of primes all at once.
 
-The main OpenSSL Git repository is private.
-There is a public GitHub mirror of it at [github.com/openssl/openssl],
-which is updated automatically from the former on every commit.
+### 4. Optional bipartite key recombination for burst mode
 
-A local copy of the Git repository can be obtained by cloning it from
-the GitHub mirror using
+Key mixing under an optional 3-part hybrid KEX (`RSA_1`, `RSA_2`, ML-KEM) allows us to build a hybrid between per-connection PFS and time-period (e.g. per 30s) PFS. Totally optional, and we're still very fast in full PFS mode. Bipartite key recombination lets us take handshakes from ~280/s to ~1,100/s while staying within the "time-bounded forward secrecy" model that 0-RTT TLS modes do, except that in addition to a time bound, we have a probabilistic bound against attackers willing to crack some, but not all, ephemeral keys in a time window.
 
-    git clone https://github.com/openssl/openssl.git
+Imagine two lists of keys, L and R, each with two keys, L0, L1, and R0, R1. Normally, we'd choose `(L0, R0)` then `(L1, R1)` first. Notice how each key is used once. In bipartite combination mode, under pressure from a connection burst, we'd also use `(L0, R1)` and `(L1, R0)`, thus squeezing more handshakes out of the same number of RSA base keys. Each key *also* has a TTL; L0 is guaranteed to be wiped and forgotten forever after 30s by default. We also switch back to using single keys once the pressure abates and the key queue has a chance to fill up.
 
-If you intend to contribute to OpenSSL, either to fix bugs or contribute
-new features, you need to fork the GitHub mirror and clone your public fork
-instead.
+This way, we're able to position ourselves on a continuum. On one end, we have one key per connection, period, with per-connection PFS but lower burst capability. On the other end, we reuse a single KEM keypair for some time. The blast radius of a key pair compromise (which also requires an ML-KEM break!) is the one connection in the former case, and the whole 30s window in the latter case. Using two RSA keys in combination this way creates an intermediate level of security.
 
-    git clone https://github.com/yourname/openssl.git
+I may delete this whole mechanism, depending on feedback. We're already plenty fast without it, and I haven't even written the GPU kernel. Turns out even the CPU RSA kernel is much faster than I expected when I sketched out a limited key reuse facility.
 
-This is necessary because all development of OpenSSL nowadays is done via
-GitHub pull requests. For more details, see [Contributing](#contributing).
+(As an aside, the single-RSA 256-bit IFMA kernel in this tree beats the upstream OpenSSL one by 40% on LNL P-cores.)
 
-Build and Install
-=================
+## Running the benchmarks
 
-After obtaining the Source, have a look at the [INSTALL](INSTALL.md) file for
-detailed instructions about building and installing OpenSSL. For some
-platforms, the installation instructions are amended by a platform specific
-document.
+From the repository root on Linux, build with the flags used on Lunar Lake. The TLS benchmark pins handshake workers to CPUs 0–3 and starts the pool on CPUs 4–7. Run each benchmark on an otherwise idle machine.
 
- * [Notes for UNIX-like platforms](NOTES-UNIX.md)
- * [Notes for Android platforms](NOTES-ANDROID.md)
- * [Notes for Windows platforms](NOTES-WINDOWS.md)
- * [Notes for the DOS platform with DJGPP](NOTES-DJGPP.md)
- * [Notes for the OpenVMS platform](NOTES-VMS.md)
- * [Notes on Perl](NOTES-PERL.md)
- * [Notes on Valgrind](NOTES-VALGRIND.md)
+```sh
+mkdir -p build/optimized
+cd build/optimized
+../../Configure no-shared no-module -O3 -march=native -fPIC -fvisibility=hidden -fno-semantic-interposition -g
+make -j8
+make rsa-kem-tests
+make rsa-kem-tls-bench
+make rsa-kem-client-bench
+```
 
-Specific notes on upgrading to OpenSSL 3.x from previous versions can be found
-in the [ossl-guide-migration(7ossl)] manual page.
+In the build directory, `rsa-kem-tls-perf.tsv` gives the warm-burst and sustained handshake timings. `rsa-kem-client-perf.tsv` gives the client and server timings for the exchange comparisons.
 
-Documentation
-=============
+## FAQ
 
-README Files
-------------
+### Do we have perfect forward secrecy?
 
-There are some README.md files in the top level of the source distribution
-containing additional information on specific topics.
+Yes, as defined by maintaining session privacy even after long-term keys are compromised. We are not secure, nor is anyone secure, against an attacker getting a memory dump of a process in the middle of a session.
 
- * [Information about the OpenSSL QUIC protocol implementation](README-QUIC.md)
- * [Information about the OpenSSL Provider architecture](README-PROVIDERS.md)
- * [Information about using the OpenSSL FIPS validated module](README-FIPS.md)
+### PFS... even though it's RSA-based?
 
-The OpenSSL Guide
------------------
+Also yes.
 
-There are some tutorial and introductory pages on some important OpenSSL topics
-within the [OpenSSL Guide].
+### Is this FIPS compliant?
 
-Manual Pages
-------------
+It's about as FIPS compliant as lithium is water-compliant. I start by using RSA exponent 3 instead of 65537 (big perf win, and safe for us because our messages are random) and escalate crimes from there.
 
-The manual pages for the master branch and all current stable releases are
-available online.
+### Is it secure?
 
-- [OpenSSL master](https://docs.openssl.org/master/)
-- [OpenSSL 4.1](https://docs.openssl.org/4.1/)
-- [OpenSSL 4.0](https://docs.openssl.org/4.0/)
-- [OpenSSL 3.5](https://docs.openssl.org/3.5/)
+To the best of my knowledge, assuming the security of the primitives, it should be. I've cribbed extensively from ML-KEM, including, e.g. using a dummy reject key to hide timing of vanishingly rare decrypt failures.
 
-Demos
------
+Of course you should take nobody's word for granted on security, not even mine. Famously, "anyone can make a cipher he himself cannot break".
 
-There are numerous source code demos for using various OpenSSL capabilities in the
-[demos subfolder](./demos).
+The biggest security question marks are the use of multi-power RSA and the (OPTIONAL!) bipartite key mixing concept. If multi-power RSA is too exotic, we can fall back to multi-prime RSA and decrease our key generation rate to 2/3 of very fast, which is still fast.
 
-Wiki
-----
+### Isn't reusing keys ultra-bad? I hear if I reuse a CTR nonce, the sun explodes
 
-There is a [GitHub Wiki] which is currently not very active.
+In PFS mode, each RSA modulus is used once. In bipartite combination mode, each connection gets a unique pair of moduli, each of which can individually be used in up to `max_uses` (default 8) pairs.
 
-License
-=======
+Here, we're trying to compromise between each connection having unique keys and using an ephemeral keypair for a whole 30s window, or longer, as RFC 9690 contemplates. This scheme is much stricter than RFC 9690, which contemplates long-term reuse of RSA-KEM keys.
 
-OpenSSL is licensed under the Apache License 2.0, which means that
-you are free to get and use it for commercial and non-commercial
-purposes as long as you fulfill its conditions.
+Keep in mind that you have to break both members of each pair *and* ML-KEM to decrypt the session. For RSA-KEM, reusing an ephemeral keypair doesn't cause anything bad to happen except increasing the compromise radius of a key break and creating time-limited linkability.
 
-See the [LICENSE.txt](LICENSE.txt) file for more details.
+### Lean...
 
-Support
-=======
+...ing tower of hacks? Why, thank you!
 
-There are various ways to get in touch. The correct channel depends on
-your requirement. See the [SUPPORT](SUPPORT.md) file for more details.
+### Did you write this by hand?
 
-Contributing
-============
+The exposition, yes. The code, no. I just did this tonight and wouldn't have had time to hand-optimize all the vector stuff. I directed the overall design.
 
-If you are interested and willing to contribute to the OpenSSL project,
-please take a look at the [CONTRIBUTING](CONTRIBUTING.md) file.
+### What happens on pool underflow?
 
-Legalities
-==========
+It depends. Once we're out of never-used keys, if we're in bipartite mode, we start reusing keys in new combinations up to the limits spelled out in `max_uses` and `key_ttl`. If we're in PFS mode, or after we deplete allowed key combinations, we block waiting for worker threads to produce more RSA keys. Ultimately, as load increases, connection rate converges to prime production rate. Normal client machines should seldom hit this situation, and because our prime generation is so fast, the consequence of doing so is that connection latency decays from excellent to merely adequate.
 
-A number of nations restrict the use or export of cryptography. If you are
-potentially subject to such restrictions, you should seek legal advice before
-attempting to develop or distribute cryptographic code.
+If we need a `_1`, `_2` key combination and have checked all our grid cells, we need to make a new batch; we don't have to wait for the whole batch: clients waiting on a prime can get the primes as they come off the assembly line, usually after around 5ms.
 
-Copyright
-=========
+### Does a max `key_ttl` of 30s mean we have a latency spike every 30s?
 
-Copyright (c) 1998-2026 The OpenSSL Project Authors
+No. We have a continuous queue of RSA keys ready to be used. The 30s timer starts ticking when each key is used. In PFS mode, there's no reuse and each key is discarded immediately upon its first and only use.
 
-Copyright (c) 1995-1998 Eric A. Young, Tim J. Hudson
+### So we drain battery continuously?
 
-All rights reserved.
+No. We stop making new primes and RSA keys when our queue fills up, and we size the queue by estimated bulk demand and observed prime creation time.
 
-<!-- Links  -->
+### How much memory do we use?
 
-[www.openssl.org]:
-    <https://www.openssl.org>
-    "OpenSSL Homepage"
+Default memory cap is 512KB.
 
-[github.com/openssl/openssl]:
-    <https://github.com/openssl/openssl>
-    "OpenSSL GitHub Mirror"
+### What makes this so cheap on the server?
 
-[GitHub Wiki]:
-    <https://github.com/openssl/openssl/wiki>
-    "OpenSSL Wiki"
+The client generates all the RSA keys. All the server does is take the session key it's generated anyway and encrypt it under the public key the client sends as a normal part of the KEM protocol. For this RSA-KEM project, the encapsulation is just regular RSA modular exponentiation. However, because we have bipartite keys, we're able to do the two encapsulations in parallel, so the server gets its two RSA encrypt operations for the price of one.
 
-[ossl-guide-migration(7ossl)]:
-    <https://docs.openssl.org/master/man7/ossl-guide-migration>
-    "OpenSSL Migration Guide"
+### Why not just literal RFC 9690?
 
-[RFC 8446]:
-     <https://tools.ietf.org/html/rfc8446>
+Too slow.
 
-[RFC 6347]:
-     <https://tools.ietf.org/html/rfc6347>
+### Isn't it bad to give users config knobs they don't know how to use?
 
-[RFC 9000]:
-     <https://tools.ietf.org/html/rfc9000>
+For a production system, yes. For a research sketch, no. Lots of famous cryptosystems, like AES, are combinations of parameterized schemes with specific parameter values, values that were in flux during standardization. The purpose of the knobs is to figure out what works.
 
-[RFC 9147]:
-    <https://tools.ietf.org/html/rfc9147>
+### Wouldn't GPU or NPU kernels be faster?
 
-[Binaries]:
-    <https://github.com/openssl/openssl/wiki/Binaries>
-    "List of third party OpenSSL binaries"
+Probably, possibly much. Future work. I'm encouraged that even a pure CPU implementation seems more than efficient enough to be viable.
 
-[OpenSSL Guide]:
-    <https://docs.openssl.org/master/man7/ossl-guide-introduction>
-    "An introduction to OpenSSL"
+### Should I use this in production?
 
-<!-- Logos and Badges -->
+**ABSOLUTELY DO NOT USE THIS IN PRODUCTION. DO NOT USE ANY CRYPTOSYSTEM, ESPECIALLY NEW, WITHOUT EXPERT REVIEW. I AM NOT AN EXPERT. THIS SHOULD GO WITHOUT SAYING BUT I MUST INCLUDE THIS NOTE ANYWAY.**
 
-[openssl logo]:
-    doc/images/openssl.svg
-    "OpenSSL Logo"
+[^power]: `N = p² * q`? Is it possible to learn this... power? Not from a standards committee. Multi-prime RSA, i.e. `N = p * q * r`, has precedent and OpenSSL has OOTB support for it, but `N = p² * q` has a smaller literature, begun with Takagi describing the technique in 1998.
 
-[github actions ci badge]:
-    <https://github.com/openssl/openssl/workflows/GitHub%20CI/badge.svg>
-    "GitHub Actions CI Status"
+[^pool]: Unless the pool underflows, but if it does, on a client, you're going to hit other contention issues too.
 
-[github actions ci]:
-    <https://github.com/openssl/openssl/actions/workflows/ci.yml>
-    "GitHub Actions CI"
-
-[appveyor badge]:
-    <https://ci.appveyor.com/api/projects/status/8e10o7xfrg73v98f/branch/master?svg=true>
-    "AppVeyor Build Status"
-
-[appveyor jobs]:
-    <https://ci.appveyor.com/project/openssl/openssl/branch/master>
-    "AppVeyor Jobs"
+[^bulk]: Apparently under-explored in the literature, unless you're the sort of guy who says "You know what? I'm going to make a POST QUANTUM RSA, and I'm going to do it with ONE TERABYTE keys". Fun paper, but useless for this project.

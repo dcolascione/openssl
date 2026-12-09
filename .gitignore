@@ -2,6 +2,7 @@
 /.dir-locals.el
 
 # Top level excludes
+/build/
 /Makefile.in
 /Makefile
 /MINFO
@@ -98,6 +99,9 @@ providers/common/include/prov/der_wrap.h
 providers/common/include/prov/der_sm2.h
 providers/common/include/prov/der_ml_dsa.h
 providers/common/include/prov/der_hkdf.h
+/providers/implementations/keymgmt/mlx_prime_gaps.h
+/test/rsa_kem_bench
+/test/rsa_prime_bench
 providers/fips/fipsparams.inc
 crypto/evp/evp_enc.inc
 ssl/t1_lib.inc

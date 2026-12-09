@@ -28,6 +28,7 @@
 #include "internal/cryptlib.h"
 #include "internal/comp.h"
 #include "internal/ssl_unwrap.h"
+#include "internal/tlsgroups.h"
 #include <openssl/ocsp.h>
 #include "internal/usdt.h"
 
@@ -2356,6 +2357,19 @@ MSG_PROCESS_RETURN tls_process_server_hello(SSL_CONNECTION *s, PACKET *pkt)
         /* SSLfatal() already called */
         goto err;
     }
+
+    /* A final ServerHello resolves all offers, including a PSK-only resumption. */
+    for (size_t i = 0; i < s->s3.tmp.num_ks_pkey; i++) {
+        if (s->s3.tmp.ks_group_id[i] == OSSL_TLS_GROUP_ID_RSA3072MLKEM768) {
+            if (s->s3.tmp.pkey == s->s3.tmp.ks_pkey[i])
+                s->s3.tmp.pkey = NULL;
+            EVP_PKEY_free(s->s3.tmp.ks_pkey[i]);
+            s->s3.tmp.ks_pkey[i] = NULL;
+        }
+    }
+#ifndef OPENSSL_NO_ECH
+    ossl_ech_free_stashed_key_shares(&s->ext.ech);
+#endif
 
 #ifndef OPENSSL_NO_SCTP
     /*

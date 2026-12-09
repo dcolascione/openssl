@@ -1261,6 +1261,61 @@ IF[{- !$disabled{tests} -}]
       INCLUDE[ml_kem_internal_test]=../include ../apps/include
       DEPEND[ml_kem_internal_test]=../libcrypto.a libtestutil.a
 
+      IF[{- $config{target} =~ /^linux/ && !$disabled{threads} -}]
+        PROGRAMS{noinst}=mlx_pool_test
+        SOURCE[mlx_pool_test]=mlx_pool_test.c mlx_pool_controller_test.c
+        INCLUDE[mlx_pool_test]=.. ../include ../apps/include
+        DEPEND[mlx_pool_test]=../libcrypto.a libtestutil.a
+
+        IF[{- !$disabled{tls1_3} -}]
+          PROGRAMS{noinst}=rsa_pool_tls_bench
+          SOURCE[rsa_pool_tls_bench]=rsa_pool_tls_bench.c
+          INCLUDE[rsa_pool_tls_bench]=.. ../include
+          DEPEND[rsa_pool_tls_bench]=../libssl.a ../libcrypto.a
+        ENDIF
+
+        PROGRAMS{noinst}=rsa_kem_bench
+        SOURCE[rsa_kem_bench]=rsa_kem_bench.c rsa_pool_bench.c
+        INCLUDE[rsa_kem_bench]=.. ../include
+        DEPEND[rsa_kem_bench]=../libcrypto.a
+
+        IF[{- $config{target} =~ /^linux-x86_64/ && $config{build_file} eq "Makefile" -}]
+          IF[{- !$disabled{asm} && ($target{asm_arch} // '') eq 'x86_64' -}]
+            PROGRAMS{noinst,explicit}=rsa_mr_bench
+            SOURCE[rsa_mr_bench]=rsa_mr_bench.c rsa_mr_vector.c rsa_mr_discover.c rsa_braid_asm.s
+            DEFINE[rsa_mr_bench]=OPENSSL_CPUID_OBJ
+            DEPEND[rsa_mr_vector.o]=../crypto/bn/mlx_power4.h
+            INCLUDE[rsa_mr_bench]=.. ../include
+            DEPEND[rsa_mr_bench]=../libcrypto.a
+            WRAP[rsa_mr_bench]=RAND_priv_bytes_ex BN_priv_rand_range_ex \
+                               ossl_mlx_prime_braid ossl_mlx_ifma_mr4
+            PROGRAMS{noinst,explicit}=rsa_braid_bench
+            SOURCE[rsa_braid_bench]=rsa_braid_bench.c rsa_braid_asm.s
+            INCLUDE[rsa_braid_bench]=.. ../include
+            DEPEND[rsa_braid_bench]=../libcrypto.a
+            WRAP[rsa_braid_bench]=ossl_mlx_sieve_ifma
+            GENERATE[rsa_braid_asm.s]=rsa_braid_asm.pl
+            DEPEND[rsa_braid_asm.s]=../providers/implementations/keymgmt/mlx_braid_x86_64.pl \
+                                    ../crypto/perlasm/x86_64-xlate.pl
+          ENDIF
+          IF[{- !$disabled{asm} && ($target{asm_arch} // '') eq 'x86_64' -}]
+            PROGRAMS{noinst,explicit}=rsa_one_decap_bench
+            SOURCE[rsa_one_decap_bench]=rsa_one_decap_bench.c
+            INCLUDE[rsa_one_decap_bench]=.. ../include
+            DEFINE[rsa_one_decap_bench]=OPENSSL_BN_ASM_MONT
+            DEPEND[rsa_one_decap_bench]=../libcrypto.a
+            WRAP[rsa_one_decap_bench]=ossl_mlx_ifma_capable ossl_bn_mod_exp_prime1024_fixed \
+                                      ossl_mlx_ifma_modexp4_1024_ct
+          ENDIF
+          PROGRAMS{noinst,explicit,ex_libs=-lgmp}=rsa_prime_bench
+          SOURCE[rsa_prime_bench]=rsa_prime_bench.c rsa_prime_ifma.c
+          INCLUDE[rsa_prime_bench]=.. ../include
+          DEPEND[rsa_prime_bench]=../libcrypto.a
+          WRAP[rsa_prime_bench]=ossl_bn_rsa_fips186_5_gen_prob_primes BN_generate_prime_ex2 \
+                                ossl_rsa_generate_multi_prime_key BN_mod_exp BN_check_prime
+          UNIT_TEST[rsa_prime_bench]=
+        ENDIF
+      ENDIF
       PROGRAMS{noinst}=ml_kem_evp_extra_test
       SOURCE[ml_kem_evp_extra_test]=ml_kem_evp_extra_test.c
       INCLUDE[ml_kem_evp_extra_test]=../include ../apps/include

@@ -14,6 +14,7 @@
 #include <openssl/objects.h>
 #include "internal/nelem.h"
 #include "ssl_local.h"
+#include "internal/tlsgroups.h"
 #include <openssl/md5.h>
 #include <openssl/dh.h>
 #include <openssl/rand.h>
@@ -4355,6 +4356,10 @@ long ssl3_ctrl(SSL *s, int cmd, long larg, void *parg)
     case SSL_CTRL_GET_TMP_KEY:
         if (sc->session == NULL || sc->s3.tmp.pkey == NULL) {
             return 0;
+        } else if (EVP_PKEY_is_a(sc->s3.tmp.pkey, "RSA3072MLKEM768")) {
+            /* Inspection can outlive the connection's checkout. */
+            *(EVP_PKEY **)parg = EVP_PKEY_dup(sc->s3.tmp.pkey);
+            return *(EVP_PKEY **)parg != NULL;
         } else {
             if (!EVP_PKEY_up_ref(sc->s3.tmp.pkey))
                 return 0;
@@ -5397,6 +5402,43 @@ err:
     return pkey;
 }
 
+/* The provider owns the pool through this parameter-only key. Key generation
+ * may wait for a producer, so it runs after releasing the SSL_CTX lock. */
+static EVP_PKEY *mlx_pool_template(SSL_CTX *ctx, const char *algorithm)
+{
+    EVP_PKEY_CTX *gen = NULL;
+    EVP_PKEY *result = NULL;
+    MLX_POOL_CONFIG *cfg = &ctx->mlx_pool_config;
+    OSSL_PARAM params[] = {
+        OSSL_PARAM_uint32(OSSL_MLX_POOL_MAX_USES, &cfg->max_uses),
+        OSSL_PARAM_uint64(OSSL_MLX_POOL_MAX_KEY_TTL_MS, &cfg->max_key_ttl_ms),
+        OSSL_PARAM_size_t(OSSL_MLX_POOL_MAX_MEMORY_BYTES, &cfg->max_memory_bytes),
+        OSSL_PARAM_uint64(OSSL_MLX_POOL_MAX_PFS_LATENCY_MS, &cfg->max_pfs_latency_ms),
+        OSSL_PARAM_END
+    };
+
+    if (!CRYPTO_THREAD_read_lock(ctx->lock))
+        return NULL;
+    if (ctx->mlx_pool_template == NULL) {
+        CRYPTO_THREAD_unlock(ctx->lock);
+        if (!CRYPTO_THREAD_write_lock(ctx->lock))
+            return NULL;
+        if (ctx->mlx_pool_template == NULL) {
+            gen = EVP_PKEY_CTX_new_from_name(ctx->libctx, algorithm, ctx->propq);
+            if (gen == NULL || EVP_PKEY_paramgen_init(gen) <= 0
+                || EVP_PKEY_CTX_set_params(gen, params) <= 0
+                || EVP_PKEY_generate(gen, &ctx->mlx_pool_template) <= 0)
+                goto end;
+        }
+    }
+    if (EVP_PKEY_up_ref(ctx->mlx_pool_template))
+        result = ctx->mlx_pool_template;
+end:
+    CRYPTO_THREAD_unlock(ctx->lock);
+    EVP_PKEY_CTX_free(gen);
+    return result;
+}
+
 /* Generate a private key from a group ID */
 EVP_PKEY *ssl_generate_pkey_group(SSL_CONNECTION *s, uint16_t id)
 {
@@ -5408,6 +5450,18 @@ EVP_PKEY *ssl_generate_pkey_group(SSL_CONNECTION *s, uint16_t id)
     if (ginf == NULL) {
         SSLfatal(s, SSL_AD_INTERNAL_ERROR, ERR_R_INTERNAL_ERROR);
         goto err;
+    }
+
+    if (!s->server && id == OSSL_TLS_GROUP_ID_RSA3072MLKEM768) {
+        EVP_PKEY *pool = mlx_pool_template(sctx, ginf->algorithm);
+
+        if (pool != NULL) {
+            pkey = ssl_generate_pkey(s, pool);
+            EVP_PKEY_free(pool);
+        }
+        if (pkey == NULL)
+            SSLfatal(s, SSL_AD_INTERNAL_ERROR, ERR_R_EVP_LIB);
+        return pkey;
     }
 
     pctx = EVP_PKEY_CTX_new_from_name(sctx->libctx, ginf->algorithm,
@@ -5576,9 +5630,12 @@ int ssl_decapsulate(SSL_CONNECTION *s, EVP_PKEY *privkey,
 
     OSSL_USDT_new_child(s, pctx);
 
-    if (EVP_PKEY_decapsulate_init(pctx, NULL) <= 0
-        || EVP_PKEY_decapsulate(pctx, NULL, &pmslen, ct, ctlen) <= 0) {
+    if (EVP_PKEY_decapsulate_init(pctx, NULL) <= 0) {
         SSLfatal(s, SSL_AD_INTERNAL_ERROR, ERR_R_INTERNAL_ERROR);
+        goto err;
+    }
+    if (EVP_PKEY_decapsulate(pctx, NULL, &pmslen, ct, ctlen) <= 0) {
+        SSLfatal(s, SSL_AD_ILLEGAL_PARAMETER, SSL_R_BAD_KEY_SHARE);
         goto err;
     }
 

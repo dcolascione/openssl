@@ -22,5 +22,5 @@ plan skip_all => "needs ECX enabled"
 plan tests => 1;
 
 ok(run(test(["tls13groupselection_test", srctop_file("apps", "server.pem"),
-             srctop_file("apps", "server.pem")])),
+             srctop_file("apps", "server.pem"), srctop_file("test", "certs", "rootcert.pem")])),
    "running tls13groupselection_test");

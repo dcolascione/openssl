@@ -875,6 +875,8 @@ DEFINE_STACK_OF(X509_HS_CACHE_ENT)
 
 struct ssl_ctx_st {
     OSSL_LIB_CTX *libctx;
+    EVP_PKEY *mlx_pool_template;
+    MLX_POOL_CONFIG mlx_pool_config;
 
     const SSL_METHOD *method;
     STACK_OF(SSL_CIPHER) *cipher_list;
